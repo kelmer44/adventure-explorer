@@ -1182,6 +1182,15 @@ speech are also available when present in the game data. See [SCUMM V2](#scummv2
 Open the game data folder containing `R00.CC4`. Keep the other CC4 files and PAK
 archives, including `RES.PAK`, in the same folder.
 
+The CD release also works: open the CD root (it uses its `SHADOW` folder) or open `SHADOW` / `MUSEE` (the bundled Lovecraft Museum) directly. Its
+`D00.NAR`-`D07.NAR` files hold the spoken narration: a `u32le` offset table (empty slots are 0,
+offsets are not always ascending) followed by Creative Voice clips whose first byte is a flag
+instead of `C`. They show up as `Narration` categories and play as 8-bit PCM (1,698 clips in
+`SHADOW`, 30 in `MUSEE`, all decoded). The `D/E/I/S/T.CC4` files are the dialogue text in German,
+English, Italian, Spanish and French. `MUS.PAK` (AdLib `.ADD` songs) is listed but shown as raw data.
+
+Run `lua scripts/tests/comet.lua [CD folder]` for the NAR regression tests and a full clip scan.
+
 <a id="sci"></a>
 
 ## Sierra SCI

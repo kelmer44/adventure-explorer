@@ -913,15 +913,102 @@ local function hex_dump(data, max_bytes)
 end
 
 -- ============================================================================
+-- NAR narration files (CD version): D00.NAR .. D07.NAR, MUSEE/D06.NAR
+-- u32le offset table (slot 0 may be 0 = unused, other slots may be 0 too, and
+-- offsets are not always ascending), each clip is a Creative Voice File whose
+-- first byte ('C') is replaced by a small flag (0, 1 or 2). A clip runs up to
+-- the next higher offset (or the end of the file).
+-- ============================================================================
+
+local function parse_nar_entries(f)
+    local fsize = file_size(f)
+    if fsize < 8 then return nil end
+    local head = file_read(f, 0, math.min(fsize, 65536))
+    if not head or #head < 8 then return nil end
+
+    -- The table ends where the data starts: the smallest non-zero offset
+    local table_end = fsize
+    local i = 0
+    while i * 4 + 4 <= #head and i * 4 < table_end do
+        local v = u32le(head, i * 4 + 1)
+        if v > 0 and v < table_end then table_end = v end
+        i = i + 1
+    end
+    if table_end < 4 or table_end % 4 ~= 0 or table_end > #head then return nil end
+
+    local count = math.floor(table_end / 4)
+    local offs, uniq = {}, {}
+    for k = 0, count - 1 do
+        local v = u32le(head, k * 4 + 1)
+        offs[k] = v
+        if v >= table_end and v < fsize then uniq[#uniq + 1] = v end
+    end
+    table.sort(uniq)
+
+    local entries = {}
+    for k = 0, count - 1 do
+        local v = offs[k]
+        if v >= table_end and v < fsize then
+            local size = fsize - v
+            for _, u in ipairs(uniq) do
+                if u > v then size = u - v; break end
+            end
+            entries[#entries + 1] = { index = k, offset = v, data_size = size }
+        end
+    end
+    return entries, count
+end
+
+-- Build a sound result from a VOC clip whose first byte was overwritten
+local function voc_sound_result(data, label)
+    local fixed = "C" .. data:sub(2)
+    local pcm_data, sr = decode_voc_pcm(fixed)
+    local voc_info = parse_voc_info(fixed)
+    if pcm_data and sr > 0 then
+        local sound = sound_create_pcm(sr, 8, 1, false, pcm_data)
+        if sound then
+            local desc = "VOC Sound - " .. label
+            if voc_info then
+                desc = desc .. string.format(
+                    "\nFormat: Creative Voice File v%s\nSample Rate: %d Hz\nDuration: %.2f seconds",
+                    voc_info.version, voc_info.sample_rate, voc_info.duration)
+            end
+            return { type = "sound", sound = sound, description = desc }
+        end
+    end
+    if voc_info then
+        local info = string.format("VOC Sound - %s\n\n", label)
+        info = info .. string.format("Format: Creative Voice File v%s\n", voc_info.version)
+        info = info .. string.format("Sample Rate: %d Hz\n", voc_info.sample_rate)
+        info = info .. string.format("Samples: %d\n", voc_info.total_samples)
+        info = info .. string.format("Duration: %.2f seconds\n", voc_info.duration)
+        info = info .. string.format("Data Size: %d bytes\n", #data)
+        return { type = "text", text = info }
+    end
+    local info = string.format("Sound - %s\nData Size: %d bytes\n\n", label, #data)
+    return { type = "text", text = info .. hex_dump(data, 128) }
+end
+
+-- ============================================================================
 -- Detection
 -- ============================================================================
 
-local function is_comet(game_path)
-    return file_exists(game_path .. "/r00.cc4") or file_exists(game_path .. "/R00.CC4")
+local function has_r00(dir)
+    return file_exists(dir .. "/r00.cc4") or file_exists(dir .. "/R00.CC4")
+end
+
+-- The CD root folder holds the game in SHADOW (and the Lovecraft Museum in
+-- MUSEE); accept either the data folder itself or the CD root.
+local function resolve_root(game_path)
+    if has_r00(game_path) then return game_path end
+    for _, sub in ipairs({ "SHADOW", "shadow", "Shadow", "MUSEE", "musee", "Musee" }) do
+        if has_r00(game_path .. "/" .. sub) then return game_path .. "/" .. sub end
+    end
+    return nil
 end
 
 function engine.detect(game_path)
-    return is_comet(game_path)
+    return resolve_root(game_path) ~= nil
 end
 
 -- ============================================================================
@@ -929,6 +1016,7 @@ end
 -- ============================================================================
 
 function engine.get_resources(game_path)
+    game_path = resolve_root(game_path) or game_path
     local files = list_files(game_path)
     if not files then return {} end
 
@@ -1057,6 +1145,44 @@ function engine.get_resources(game_path)
         end
     end
 
+    -- --- NAR narration files (CD version) ---
+    local nar_files = {}
+    local function add_nars(dir, prefix)
+        for _, fname in ipairs(list_files(dir) or {}) do
+            if fname:lower():match("%.nar$") then
+                nar_files[#nar_files + 1] = { name = fname, path = dir .. "/" .. fname,
+                                              rel = prefix .. fname }
+            end
+        end
+    end
+    add_nars(game_path, "")
+    table.sort(nar_files, function(a, b) return a.name:lower() < b.name:lower() end)
+    for _, nf in ipairs(nar_files) do
+        local f = file_open(nf.path)
+        if f then
+            local entries = parse_nar_entries(f)
+            file_close(f)
+            if entries and #entries > 0 then
+                local mod_num = nf.name:lower():match("^d(%d+)")
+                local cat = {
+                    id = "nar_" .. nf.name,
+                    name = string.format("%s - %sNarration (%d clips)", nf.name,
+                        mod_num and ("Module " .. tonumber(mod_num) .. " ") or "", #entries),
+                    type = "category",
+                    children = {}
+                }
+                for _, e in ipairs(entries) do
+                    cat.children[#cat.children + 1] = {
+                        id   = string.format("nar_%s_%d", nf.name, e.index),
+                        name = string.format("[%d] Narration (%dB)", e.index, e.data_size),
+                        type = "sound"
+                    }
+                end
+                resources[#resources + 1] = cat
+            end
+        end
+    end
+
     -- --- CC4 files ---
     if #cc4_files > 0 then
         local cc4_cat = {
@@ -1072,9 +1198,14 @@ function engine.get_resources(game_path)
                 local entries = parse_cc4_entries(f)
                 file_close(f)
                 if entries and #entries > 0 then
+                    -- CD version: one dialogue text file per language
+                    local langs = { d = "German", e = "English", i = "Italian",
+                                    s = "Spanish", t = "French" }
+                    local lang = langs[cc4_name:lower():match("^([a-z])%.cc4$") or ""]
                     local sub_cat = {
                         id = "cc4_" .. cc4_name,
-                        name = string.format("%s (%d entries)", cc4_name, #entries),
+                        name = string.format("%s%s (%d entries)", cc4_name,
+                            lang and (" - " .. lang .. " text") or "", #entries),
                         type = "category",
                         children = {}
                     }
@@ -1223,6 +1354,7 @@ end
 -- ============================================================================
 
 function engine.load_resource(game_path, resource_id)
+    game_path = resolve_root(game_path) or game_path
     -- Floppy RES.PAK sub-resource
     local sub_idx = resource_id:match("^respak_sub_(%d+)$")
     if sub_idx then
@@ -1232,6 +1364,9 @@ function engine.load_resource(game_path, resource_id)
     local res_type, filename, index_str = resource_id:match("^(pak)_(.+)_(%d+)$")
     if not res_type then
         res_type, filename, index_str = resource_id:match("^(cc4)_(.+)_(%d+)$")
+    end
+    if not res_type then
+        res_type, filename, index_str = resource_id:match("^(nar)_(.+)_(%d+)$")
     end
     if not res_type or not filename or not index_str then
         return { type = "text", text = "Invalid resource ID: " .. resource_id }
@@ -1243,6 +1378,8 @@ function engine.load_resource(game_path, resource_id)
         return load_pak_resource(game_path, filename, res_index)
     elseif res_type == "cc4" then
         return load_cc4_resource(game_path, filename, res_index)
+    elseif res_type == "nar" then
+        return load_nar_resource(game_path, filename, res_index)
     end
 
     return nil
@@ -1305,38 +1442,7 @@ function load_pak_resource(game_path, pak_name, res_index)
 
     -- === Sound effects (VOC format in SMP.PAK) ===
     if is_smp then
-        -- Fix VOC header quirk: first byte \0 -> 'C'
-        local fixed = "C" .. data:sub(2)
-        local pcm_data, sr = decode_voc_pcm(fixed)
-        if pcm_data and sr > 0 then
-            local sound = sound_create_pcm(sr, 8, 1, false, pcm_data)
-            if sound then
-                local voc_info = parse_voc_info(fixed)
-                local desc = string.format("VOC Sound - SMP.PAK[%d]", res_index)
-                if voc_info then
-                    desc = desc .. string.format(
-                        "\nFormat: Creative Voice File v%s\nSample Rate: %d Hz\nDuration: %.2f seconds",
-                        voc_info.version, voc_info.sample_rate, voc_info.duration)
-                end
-                return { type = "sound", sound = sound, description = desc }
-            end
-        end
-        -- Fallback to text info
-        local voc_info = parse_voc_info(fixed)
-        if voc_info then
-            local info = string.format("VOC Sound Effect - SMP.PAK[%d]\n\n", res_index)
-            info = info .. string.format("Format: Creative Voice File v%s\n", voc_info.version)
-            info = info .. string.format("Sample Rate: %d Hz\n", voc_info.sample_rate)
-            info = info .. string.format("Samples: %d\n", voc_info.total_samples)
-            info = info .. string.format("Duration: %.2f seconds\n", voc_info.duration)
-            info = info .. string.format("Data Size: %d bytes\n", #data)
-            return { type = "text", text = info }
-        else
-            local info = string.format("Sound Effect - SMP.PAK[%d]\n", res_index)
-            info = info .. string.format("Data Size: %d bytes\n\n", #data)
-            info = info .. hex_dump(data, 128)
-            return { type = "text", text = info }
-        end
+        return voc_sound_result(data, string.format("SMP.PAK[%d]", res_index))
     end
 
     -- === Animation / Decoration sprites ===
@@ -1453,6 +1559,28 @@ end
 -- ============================================================================
 -- CC4 resource loader
 -- ============================================================================
+
+function load_nar_resource(game_path, nar_name, res_index)
+    local f = file_open(game_path .. "/" .. nar_name)
+    if not f then
+        return { type = "text", text = "Cannot open " .. nar_name }
+    end
+    local entries = parse_nar_entries(f)
+    local target
+    for _, e in ipairs(entries or {}) do
+        if e.index == res_index then target = e; break end
+    end
+    if not target then
+        file_close(f)
+        return { type = "text", text = string.format("Entry %d not found in %s", res_index, nar_name) }
+    end
+    local data = file_read(f, target.offset, target.data_size)
+    file_close(f)
+    if not data or #data < 32 then
+        return { type = "text", text = "Failed to read NAR clip" }
+    end
+    return voc_sound_result(data, string.format("%s[%d]", nar_name, res_index))
+end
 
 function load_cc4_resource(game_path, cc4_name, res_index)
     local f = file_open(game_path .. "/" .. cc4_name)

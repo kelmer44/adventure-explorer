@@ -272,7 +272,8 @@ offsets), `startMusic` (standard MIDI). Tested with the Spanish CD (`TOUCHE_TEST
 ### Shadow of the comet
 Branch on a scummvm fork https://github.com/sev-/scummvm/tree/comet
 
-game located in ags/SHADOW
+game located in ags/SHADOW (floppy) and ags/ShadowCD/SHADOW, ags/ShadowCD/MUSEE (CD; `.NAR` narration
+files reverse-engineered from the data: offset table + Creative Voice clips)
 
 ### Visionaire Engine (Daedalic games)
 Tools in ags/TOOLS/ANB
