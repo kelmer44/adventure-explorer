@@ -47,6 +47,48 @@ for _, id in ipairs({ 'nar_D07.NAR_1', 'nar_D07.NAR_2', 'nar_D07.NAR_4' }) do
 end
 local missing = engine.load_resource('g', 'nar_D07.NAR_3')
 assert(missing.type == 'text')
+
+-- ADD (ADLM) -> CMF conversion; add_to_cmf is an upvalue of the global PAK loader
+local function upvalue(fn, name)
+    for i = 1, 200 do
+        local n, v = debug.getupvalue(fn, i)
+        if not n then break end
+        if n == name then return v end
+    end
+    error('missing upvalue ' .. name)
+end
+local add_to_cmf = upvalue(load_pak_resource, 'add_to_cmf')
+local function add_song(melodic, track_events)
+    local inst = string.char(0x41, 0x2c, 0xe1, 0x0a, 0x00, 0x71, 0xae, 0x3f, 0xe1, 0xf4, 0x01, 0xf0, 0xfc)
+    local header_len = 0x3e
+    local track_off = header_len + #inst
+    local h = 'ADLM' .. u32(0) .. u32(track_off) .. string.rep(u32(0), 10)
+    h = h .. string.rep('\0', 0x34 - #h) .. u32(header_len)
+    h = h .. string.rep('\0', 0x3c - #h) .. '\0' .. string.char(melodic and 1 or 0)
+    h = h .. string.rep('\0', header_len - #h)
+    return h .. inst .. track_events
+end
+local song = add_song(true, string.char(
+    3, 0, 4, 0,            -- instrument 0, no attenuation
+    2, 0x50,               -- note C5 (octave 5, semitone 0), sounds at once
+    0x81, 10, 0,           -- wait 10 ticks
+    0x82, 0xd0,            -- rest (bit 7 of the note), wait 10 ticks
+    2, 0x45, 0x82, 0x45,   -- F4 held for the previous delay
+    0, 0))
+local cmf, info = add_to_cmf(song)
+assert(cmf and cmf:sub(1, 4) == 'CTMF' and info.count == 1 and info.melodic)
+assert(cmf:byte(37) == 1, 'instrument count')
+-- Carrier level 0x3f becomes attenuation 0, modulator level 0x2c becomes 0x3f - 0x2c
+assert(cmf:byte(41) == 0xe1 and cmf:byte(42) == 0xe1 and cmf:byte(43) == 0x3f - 0x2c and cmf:byte(44) == 0)
+assert(cmf:byte(51) == 0x0a, 'feedback/connection byte')
+local music = cmf:sub(41 + 16)
+local expect = string.char(0, 0xC0, 0, 0, 0x90, 72, 127, 10, 0x80, 72, 0, 10, 0x90, 65, 127, 10, 0x80, 65, 0, 0, 0xFF, 0x2F, 0)
+-- the rest at +10 ends the first note, then F4 starts at +20 and stops with the track at +30
+assert(music == expect, 'music events: ' .. music:gsub('.', function(c) return string.format('%02x ', c:byte()) end))
+assert(not add_to_cmf('ADLM'), 'truncated song rejected')
+local rhythm = add_to_cmf(add_song(false, string.char(3, 0, 2, 0x50, 0x81, 5, 0, 0, 0)))
+assert(rhythm and rhythm:find('\xB0\x67\x01', 1, true), 'rhythm mode controller')
+print('Comet ADD music conversion regressions passed')
 files['g/R00.CC4'] = 'x'
 files['root/SHADOW/R00.CC4'] = 'x'
 assert(engine.detect('g') and engine.detect('root') and not engine.detect('nope'))

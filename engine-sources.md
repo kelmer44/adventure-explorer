@@ -273,7 +273,9 @@ offsets), `startMusic` (standard MIDI). Tested with the Spanish CD (`TOUCHE_TEST
 Branch on a scummvm fork https://github.com/sev-/scummvm/tree/comet
 
 game located in ags/SHADOW (floppy) and ags/ShadowCD/SHADOW, ags/ShadowCD/MUSEE (CD; `.NAR` narration
-files reverse-engineered from the data: offset table + Creative Voice clips)
+files reverse-engineered from the data: offset table + Creative Voice clips). Music: `MUS.PAK`
+`.ADD` songs (`ADLM`), decoded from the sequencer in `ADLIBM.COM` (track table at +8, instruments at the
++0x34 offset, event handlers at 0x0A08-0x0A4A in the driver, 60 Hz from `SHADOW.EXE`'s PIT divisor).
 
 ### Visionaire Engine (Daedalic games)
 Tools in ags/TOOLS/ANB

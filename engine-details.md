@@ -1187,9 +1187,19 @@ The CD release also works: open the CD root (it uses its `SHADOW` folder) or ope
 offsets are not always ascending) followed by Creative Voice clips whose first byte is a flag
 instead of `C`. They show up as `Narration` categories and play as 8-bit PCM (1,698 clips in
 `SHADOW`, 30 in `MUSEE`, all decoded). The `D/E/I/S/T.CC4` files are the dialogue text in German,
-English, Italian, Spanish and French. `MUS.PAK` (AdLib `.ADD` songs) is listed but shown as raw data.
+English, Italian, Spanish and French.
 
-Run `lua scripts/tests/comet.lua [CD folder]` for the NAR regression tests and a full clip scan.
+`MUS.PAK` holds the AdLib music (floppy and CD): Infogrames `ADLM` songs (`.ADD`) with up to eleven
+tracks, 13-byte FM instruments and two-byte events (note, delay, instrument, attenuation) driven by a
+60 Hz timer. The format was read from the sequencer inside `ADLIBM.COM`. Each song is converted to a
+CMF and plays through the app's OPL emulation with the song's own FM instruments, so it should sound
+like the game on an AdLib card; Java MIDI output and `.mid` export use the usual approximate General
+MIDI mapping. Rhythm-mode songs (`SHADOW4`, `SHAD13`) use the OPL percussion channels. Not modelled:
+fades and volume changes made by the game, looping, fine pitch (unused) and the game's cue callbacks.
+Tempo comes from the 60 Hz timer value in `SHADOW.EXE`; the songs were checked by structure and
+rendering, not against a real card.
+
+Run `lua scripts/tests/comet.lua [CD folder]` for the NAR and music regression tests and a full clip scan.
 
 <a id="sci"></a>
 

@@ -990,6 +990,164 @@ local function voc_sound_result(data, label)
 end
 
 -- ============================================================================
+-- MUS.PAK music: Infogrames "ADLM" AdLib songs (.ADD)
+-- Format recovered from ADLIBM.COM, the AdLib driver that also contains the sequencer:
+--   0x00 "ADLM"
+--   0x08 11 x u32le track offsets (0 = unused); track i drives voice i
+--   0x34 u32le offset of the instrument table (13 bytes each, up to the first track)
+--   0x3c u8 OPL register 0xBD depth bits   0x3d u8 1 = melodic (9 voices), 0 = rhythm mode
+-- Instrument (13 bytes): [0] unused, modulator [1] KSL/level [2] reg 0x20 [3] reg 0xC0
+--   [4] reg 0xE0 [5] reg 0x60 [6] reg 0x80, carrier [7..12] the same (its [9] is unused).
+--   The level byte holds KSL in bits 6-7 and the loudness (63 = loudest) in bits 0-5, so the
+--   OPL attenuation is 63 - level.
+-- Track events are (command, parameter) byte pairs; bit 7 of the command means "wait":
+--   0 end of track   1 delay (parameter + one extra byte = u16 ticks; waits when bit 7 is set)
+--   2 note: bits 0-3 semitone, 4-6 octave (block), bit 7 = rest; sounds immediately, and a bit-7
+--     command ends the tick, waiting for the current delay   3 instrument   4 attenuation
+--   5 fine pitch (always 0 in the shipped songs)   6 callback into the game   7-9 no-op
+-- The driver is ticked by the game's 60 Hz timer (PIT divisor 19886).
+-- ============================================================================
+
+local ADD_TICKS_PER_SECOND = 60
+
+local function vlq_bytes(n)
+    local t = { n % 128 }
+    n = math.floor(n / 128)
+    while n > 0 do
+        table.insert(t, 1, (n % 128) + 128)
+        n = math.floor(n / 128)
+    end
+    return t
+end
+
+local function parse_add_song(data)
+    if #data < 0x3e or data:sub(1, 4) ~= "ADLM" then return nil end
+    local inst_off = u32le(data, 0x35)
+    local tracks, first = {}, #data
+    for i = 0, 10 do
+        local o = u32le(data, 9 + i * 4)
+        tracks[i] = o
+        if o > 0 and o < first then first = o end
+    end
+    if inst_off < 0x3e or inst_off >= first then return nil end
+    local count = math.floor((first - inst_off) / 13)
+    if count < 1 then return nil end
+    local instruments = {}
+    for i = 0, count - 1 do
+        local base = inst_off + i * 13 + 1 -- 1-based index of the instrument's first byte
+        local rec = {}
+        for j = 0, 12 do rec[j] = data:byte(base + j) end
+        instruments[i] = rec
+    end
+    return {
+        tracks = tracks, instruments = instruments, count = count,
+        depth = data:byte(0x3d), melodic = data:byte(0x3e) ~= 0,
+    }
+end
+
+-- Translate the track events into timed MIDI events: { tick, order, status, d1, d2 }
+local function add_track_events(data, song, track, out)
+    local rhythm = not song.melodic
+    local channel = track
+    if rhythm and track >= 6 then channel = track + 5 end -- BD, SD, TOM, CYM, HH = CMF channels 11-15
+    local pos = song.tracks[track] + 1
+    local tick, delay, attenuation = 0, 0, 0
+    local pending, sounding = nil, nil
+    local size = #data
+
+    local function flush()
+        if pending == nil then return end
+        if sounding then out[#out + 1] = { tick, 0, 0x80 + channel, sounding, 0 }; sounding = nil end
+        if pending < 128 then
+            local note = 12 * (math.floor(pending / 16) % 8 + 1) + pending % 16
+            local velocity = 127 - attenuation
+            if velocity > 0 and note < 128 then
+                out[#out + 1] = { tick, 2, 0x90 + channel, note, velocity }
+                sounding = note
+            end
+        end
+        pending = nil
+    end
+
+    while pos + 1 <= size do
+        local c, a = data:byte(pos), data:byte(pos + 1)
+        pos = pos + 2
+        local cmd, wait = c % 128, c >= 128
+        if cmd == 0 then break
+        elseif cmd == 1 then
+            if pos > size then break end
+            delay = a + data:byte(pos) * 256
+            pos = pos + 1
+        elseif cmd == 2 then pending = a
+        elseif cmd == 3 then
+            if song.instruments[a] then out[#out + 1] = { tick, 1, 0xC0 + channel, a, 0 } end
+        elseif cmd == 4 then attenuation = math.min(a, 127)
+        end
+        if wait then
+            flush()
+            tick = tick + delay
+        end
+    end
+    flush()
+    if sounding then out[#out + 1] = { tick, 0, 0x80 + channel, sounding, 0 } end
+end
+
+-- Build a Creative Music File (instrument bank + MIDI stream) from an ADD song
+local function add_to_cmf(data)
+    local song = parse_add_song(data)
+    if not song then return nil end
+
+    local events = {}
+    local used = {}
+    for track = 0, 10 do
+        if song.tracks[track] > 0 and song.tracks[track] < #data and
+           (track < 9 or not song.melodic) then
+            add_track_events(data, song, track, events)
+        end
+    end
+    local depth = math.floor(song.depth / 64) % 4
+    if depth ~= 0 then events[#events + 1] = { 0, 0, 0xB0, 0x63, depth } end
+    if not song.melodic then events[#events + 1] = { 0, 0, 0xB0, 0x67, 1 } end
+    for i, e in ipairs(events) do e[6] = i end
+    table.sort(events, function(x, y)
+        if x[1] ~= y[1] then return x[1] < y[1] end
+        if x[2] ~= y[2] then return x[2] < y[2] end
+        return x[6] < y[6]
+    end)
+
+    local music, last, status = {}, 0, nil
+    for _, e in ipairs(events) do
+        for _, b in ipairs(vlq_bytes(e[1] - last)) do music[#music + 1] = b end
+        last = e[1]
+        music[#music + 1] = e[3]
+        music[#music + 1] = e[4]
+        if e[3] < 0xC0 or e[3] >= 0xE0 then music[#music + 1] = e[5] end
+    end
+    for _, b in ipairs({ 0, 0xFF, 0x2F, 0 }) do music[#music + 1] = b end
+
+    local function w16(v) return string.char(v % 256, math.floor(v / 256) % 256) end
+    local header_size = 40
+    local inst_bytes = {}
+    for i = 0, song.count - 1 do
+        local r = song.instruments[i]
+        -- CMF: 20 reg pairs (mod, car), 40, 60, 80, E0, then C0 and padding
+        local function tl(v) return v - v % 64 + (63 - v % 64) end
+        inst_bytes[#inst_bytes + 1] = string.char(
+            r[2], r[8], tl(r[1]), tl(r[7]), r[5], r[11], r[6], r[12],
+            r[4], r[10], r[3], 0, 0, 0, 0, 0)
+    end
+    local inst_block = table.concat(inst_bytes)
+    local music_off = header_size + #inst_block
+    local ticks_per_quarter = ADD_TICKS_PER_SECOND
+    local header = "CTMF" .. w16(0x0101) .. w16(header_size) .. w16(music_off) ..
+        w16(ticks_per_quarter) .. w16(ADD_TICKS_PER_SECOND) .. w16(0) .. w16(0) .. w16(0) ..
+        string.rep("\0", 16) .. w16(song.count) .. w16(120)
+    local chars = {}
+    for i, b in ipairs(music) do chars[i] = string.char(b) end
+    return header .. inst_block .. table.concat(chars), song
+end
+
+-- ============================================================================
 -- Detection
 -- ============================================================================
 
@@ -1078,6 +1236,7 @@ function engine.get_resources(game_path)
                 local is_scene = lower:match("^d%d+%.pak$")
                 local is_anim = lower:match("^a%d+%.pak$")
                 local is_smp = (lower == "smp.pak")
+                local is_mus = (lower == "mus.pak")
 
                 local cat = {
                     id = "pak_" .. pak_name,
@@ -1096,6 +1255,9 @@ function engine.get_resources(game_path)
                         pak_name, mod_num, #entries)
                 elseif is_smp then
                     cat.name = string.format("%s - Sound Effects (%d entries)",
+                        pak_name, #entries)
+                elseif is_mus then
+                    cat.name = string.format("%s - AdLib Music (%d songs)",
                         pak_name, #entries)
                 else
                     cat.name = string.format("%s (%d entries)", pak_name, #entries)
@@ -1129,6 +1291,10 @@ function engine.get_resources(game_path)
                     elseif is_smp then
                         res_type = "sound"
                         label = label .. " (Sound)"
+                    elseif is_mus then
+                        res_type = "midi"
+                        local song = e.name and e.name:match("%w[%w_%-]*%.%w+")
+                        label = string.format("[%d] %s", e.index, song or "Song")
                     end
 
                     cat.children[#cat.children + 1] = {
@@ -1443,6 +1609,23 @@ function load_pak_resource(game_path, pak_name, res_index)
     -- === Sound effects (VOC format in SMP.PAK) ===
     if is_smp then
         return voc_sound_result(data, string.format("SMP.PAK[%d]", res_index))
+    end
+
+    -- === AdLib music (MUS.PAK, .ADD songs) ===
+    if lower == "mus.pak" then
+        local cmf, song = add_to_cmf(data)
+        local midi = cmf and midi_create_from_cmf(cmf)
+        if midi then
+            local tracks = 0
+            for i = 0, 10 do if song.tracks[i] > 0 then tracks = tracks + 1 end end
+            return {
+                type = "midi", midi = midi,
+                description = string.format(
+                    "Infogrames AdLib song %s - %d tracks, %d FM instruments, %s, 60 Hz sequencer",
+                    (entry and entry.name or ""):match("%w[%w_%-]*%.%w+") or ("MUS.PAK[" .. res_index .. "]"),
+                    tracks, song.count, song.melodic and "9 melodic voices" or "rhythm mode")
+            }
+        end
     end
 
     -- === Animation / Decoration sprites ===
