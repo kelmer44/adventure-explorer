@@ -3,6 +3,7 @@ package adventureexplorer.model
 /** Background/sprite roles come from engine labels; decoded types are explicit. */
 enum class ExportCategory(val label: String) {
     BACKGROUNDS("Backgrounds"),
+    COMPOSITES("Composites (assembled scenes)"),
     SPRITES("Sprites"),
     UI("UI"),
     ANIMATIONS("Animations"),
@@ -35,6 +36,7 @@ object ResourceCategories {
             "image", "composite" -> {
                 add(ExportCategory.IMAGES)
                 addAll(roles)
+                if (node.type == "composite") add(ExportCategory.COMPOSITES)
             }
             "animation" -> {
                 add(ExportCategory.ANIMATIONS)

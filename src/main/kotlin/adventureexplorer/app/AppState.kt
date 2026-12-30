@@ -361,7 +361,7 @@ class AppState {
                 check(manager.detectGame(path) != null) { "Could not reopen game for export" }
                 ensureActive()
                 val exporter = ResourceExporter(load = { node ->
-                    val paletteId = if (node.type == "image" || node.type == "animation") {
+                    val paletteId = if (node.type == "image" || node.type == "composite" || node.type == "animation") {
                         val companion = companions[node.id] ?: manager.defaultPaletteFor(path, node.id)
                             ?: derivePaletteId(node.id)
                         palettes.firstOrNull { it.id == companion }?.id

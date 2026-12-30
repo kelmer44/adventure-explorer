@@ -80,6 +80,14 @@ class ResourceCategoriesTest {
     }
 
 
+    @Test fun `composites have their own category and remain images`() {
+        val scene = ResourceNode("comp:1", "Composite", "composite")
+        val nodes = listOf(ResourceNode("room", "Room 1", "category", listOf(background, scene)))
+        assertEquals(1, ResourceCategories.counts(nodes)[ExportCategory.COMPOSITES])
+        assertEquals(2, ResourceCategories.counts(nodes)[ExportCategory.IMAGES])
+        assertEquals(listOf(scene), ResourceCategories.filter(nodes, ExportCategory.COMPOSITES).single().children)
+    }
+
     @Test fun `blank search without a category returns the tree unchanged`() {
         assertSame(tree, ResourceCategories.filter(tree, null, "  "))
     }
