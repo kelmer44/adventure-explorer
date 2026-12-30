@@ -38,7 +38,7 @@ local function index(d)
     if not d then return nil end
     local bs = blocks(d)
     if not bs then return nil end
-    local idx = { names = {} }
+    local idx = { names = {}, object_states = {} }
     local kinds = { ["0R"] = "rooms", ["0C"] = "costumes", ["0S"] = "scripts", ["0N"] = "sounds" }
     for _, b in ipairs(bs) do
         local kind = kinds[b.tag]
@@ -64,7 +64,12 @@ local function index(d)
             end
             if p ~= last or d:byte(p) ~= 0 then return nil end
         elseif b.tag == "0O" then
-            if b.size ~= 8 + W(d, b.pos + 6) * 4 then return nil end
+            local n = W(d, b.pos + 6)
+            if b.size ~= 8 + n * 4 then return nil end
+            -- Per object: three class bytes, then state (high nibble) and owner.
+            for id = 0, n - 1 do
+                idx.object_states[id] = math.floor(d:byte(b.pos + 11 + id * 4) / 16)
+            end
         else
             return nil
         end
@@ -127,6 +132,7 @@ local function room(s, id)
     local bs = d and blocks(d, 7)
     if not bs then return nil end
     local hd, bm, pa, objects, images = nil, nil, nil, {}, {}
+    local slots = {}
     for _, b in ipairs(bs) do
         if b.tag == "HD" and b.size >= 12 then hd = b
         elseif b.tag == "BM" then bm = b
@@ -134,7 +140,11 @@ local function room(s, id)
         elseif b.tag == "OC" and b.size >= 19 then
             -- ScummVM resetRoomObject (V4): x/8 at +9, y/8 (low 7 bits) at +10,
             -- w/8 at +11, height in the top five bits of +17 (zero-based offsets).
-            objects[W(d, b.pos + 6)] = { w = d:byte(b.pos + 11) * 8,
+            -- ScummVM gives objects local slots in OC order; `parent` names one.
+            slots[#slots + 1] = W(d, b.pos + 6)
+            objects[W(d, b.pos + 6)] = { slot = #slots,
+                parentstate = math.floor(d:byte(b.pos + 10) / 128), parent = d:byte(b.pos + 12),
+                w = d:byte(b.pos + 11) * 8,
                 h = math.floor(d:byte(b.pos + 17) / 8) * 8,
                 x = d:byte(b.pos + 9) * 8, y = d:byte(b.pos + 10) % 128 * 8 }
         elseif b.tag == "OI" and b.size >= 12 then images[#images + 1] = b end
@@ -175,14 +185,30 @@ local function room(s, id)
             end
             if ok then
                 sprites[#sprites + 1] = { id = oid, w = obj.w, h = obj.h, x = obj.x, y = obj.y,
+                    slot = obj.slot,
                     image = image, size = b.size - 8 }
             end
         end
     end
     local r = { data = d, w = w, h = h, image = start, size = bm.size - 6,
-        objects = sprites, palette = palette }
+        objects = sprites, codes = objects, slots = slots, palette = palette }
     s.room_cache[id] = r
     return r
+end
+
+-- ScummVM drawRoomObjects/drawRoomObject: an object is drawn when its state is
+-- non-zero and each ancestor is in the state its child asks for.
+local function shown_at_start(s, r, oid)
+    local states = s.idx.object_states
+    if (states[oid] or 0) == 0 then return false end
+    local code, seen = r.codes[oid], 0
+    while code and code.parent ~= 0 and seen < 32 do
+        local parent = r.slots[code.parent]
+        if not parent then break end
+        if (states[parent] or 0) ~= code.parentstate then return false end
+        code, seen = r.codes[parent], seen + 1
+    end
+    return true
 end
 
 local function costume(s, id)
@@ -566,16 +592,26 @@ function V.load_resource(path, id, palette_id)
         if not bg then return nil end
         local layers = { { name = "Background", group = "Background",
             image = image_create_indexed(r.w, r.h, bg, pal) } }
-        for _, o in ipairs(r.objects) do
+        -- Later slots are drawn first, so the first OC object ends up on top.
+        local ordered = {}
+        for _, o in ipairs(r.objects) do ordered[#ordered + 1] = o end
+        table.sort(ordered, function(a, b) return a.slot > b.slot end)
+        local shown = 0
+        for _, o in ipairs(ordered) do
             -- VGA strips follow ScummVM's transparent codecs; EGA strips are opaque.
             local px = decode_image(r, o.image, o.w, o.h, o.size, r.palette and 256 or nil)
             if px then
-                layers[#layers + 1] = { name = "Object " .. o.id, group = "Objects", x = o.x, y = o.y,
+                local visible = shown_at_start(s, r, o.id)
+                if visible then shown = shown + 1 end
+                layers[#layers + 1] = { name = "Object " .. o.id, x = o.x, y = o.y,
+                    group = visible and "Objects (at game start)" or "Objects (hidden)",
+                    visible = visible,
                     image = image_create_indexed(o.w, o.h, px, pal, r.palette and 256 or nil) }
             end
         end
         return { type = "composite", width = r.w, height = r.h, layers = layers,
-            description = string.format("SCUMM V4 room %d composite — %d objects", number, #layers - 1) }
+            description = string.format("SCUMM V4 room %d composite — %d of %d object(s) shown at game start",
+                number, shown, #layers - 1) }
     elseif kind == "sheet" or kind == "anim" then
         local c = costume(s, number)
         if not c then return nil end

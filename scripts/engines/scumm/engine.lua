@@ -208,6 +208,36 @@ local function parse_index(data)
         end
     end
 
+    -- DOBJ: the state every object has when the game starts (ScummVM
+    -- readGlobalObjects). V5/V6 pack it in the high nibble of the owner byte;
+    -- V7 stores state and room bytes separately, told apart by block size;
+    -- V8 stores named records, and its object images are matched by name.
+    local dobj = find_block(blocks, "DOBJ")
+    if dobj then
+        local pos = dobj.data_start
+        local payload = dobj.size - 8
+        local count = wide and u32le(data, pos) or u16le(data, pos)
+        local states = {}
+        if wide then
+            if 4 + count * 46 <= payload then
+                result.object_ids = {}
+                for i = 0, count - 1 do
+                    local p = pos + 4 + i * 46
+                    local name = data:sub(p, p + 39):match("^[^%z]*")
+                    if name ~= "" then result.object_ids[name] = i end
+                    states[i] = u8(data, p + 40)
+                end
+                result.object_states = states
+            end
+        elseif payload == 2 + count * 5 then
+            for i = 0, count - 1 do states[i] = rshift(u8(data, pos + 2 + i), 4) end
+            result.object_states = states
+        elseif payload == 2 + count * 6 then
+            for i = 0, count - 1 do states[i] = u8(data, pos + 2 + i) end
+            result.object_states = states
+        end
+    end
+
     -- Resource directories: room number + offset inside that room's data
     local dcos = find_block(blocks, "DCOS")
     if dcos then result.costumes = parse_directory(data, dcos, wide) end
@@ -306,6 +336,51 @@ local function smap_strip_count(data, smap_offset, smap_size)
         n = n + 1
     end
     return n
+end
+
+-- OBCD blocks, keyed by object id.
+local function parse_object_codes(data, blocks)
+    local room_blocks = blocks
+    local codes = {}
+    local order = 0
+    for _, obcd in ipairs(room_blocks) do
+        if obcd.tag == "OBCD" then
+            -- ScummVM gives objects local slots in OBCD order; `parent` in
+            -- CDHD is such a slot number, and the order also sets draw order.
+            order = order + 1
+            local inner = scan_blocks(data, obcd.data_start, obcd.offset + obcd.size - 1)
+            local cdhd = find_block(inner, "CDHD")
+            local obna = find_block(inner, "OBNA")
+            local code = { order = order }
+            local n = cdhd and (cdhd.size - 8) or 0
+            if n == 13 then
+                code.obj_id = u16le(data, cdhd.data_start)
+                code.x = u8(data, cdhd.data_start + 2) * 8
+                code.y = u8(data, cdhd.data_start + 3) * 8
+                local flags = u8(data, cdhd.data_start + 6)
+                code.parentstate = (flags == 0x80) and 1 or band(flags, 0xF)
+                code.parent = u8(data, cdhd.data_start + 7)
+            elseif n == 17 then
+                local function s16(pos) local v = u16le(data, pos); return v >= 0x8000 and v - 0x10000 or v end
+                code.obj_id = u16le(data, cdhd.data_start)
+                code.x = s16(cdhd.data_start + 2)
+                code.y = s16(cdhd.data_start + 4)
+                local flags = u8(data, cdhd.data_start + 10)
+                code.parentstate = (flags == 0x80) and 1 or band(flags, 0xF)
+                code.parent = u8(data, cdhd.data_start + 11)
+            elseif n >= 6 then
+                code.obj_id = u16le(data, cdhd.data_start + 4)
+                code.parent = u8(data, cdhd.data_start + 6)
+                code.parentstate = u8(data, cdhd.data_start + 7)
+            end
+            if obna and code.obj_id then
+                code.name = data:sub(obna.data_start, obna.offset + obna.size - 1)
+                    :gsub("%z.*", ""):gsub("[^\32-\126]", ""):gsub("@+$", "")
+            end
+            if code.obj_id then codes[code.obj_id] = code end
+        end
+    end
+    return codes
 end
 
 -- ── Room parsing ────────────────────────────────────────────────
@@ -487,9 +562,9 @@ local function parse_room(data, room_offset, data_size)
                     if wrap then
                         local state = 0
                         for _, sm in ipairs(scan_blocks(data, wrap.data_start, wrap.offset + wrap.size - 1)) do
-                            if sm.tag == "SMAP" then
+                            if sm.tag == "SMAP" or sm.tag == "BOMP" then
                                 state = state + 1
-                                if obj.width > 0 and obj.height > 0 then
+                                if sm.tag == "SMAP" and obj.width > 0 and obj.height > 0 then
                                     obj.images[#obj.images + 1] = {
                                         state       = state,
                                         smap_offset = sm.offset + 24,
@@ -528,7 +603,7 @@ local function parse_room(data, room_offset, data_size)
 
             if obj and #obj.images == 0 then
                 for _, im in ipairs(obim_blocks) do
-                    local state = tonumber(im.tag:match("^IM(%d%d)$"))
+                    local state = tonumber(im.tag:match("^IM(%x%x)$") or "", 16)
                     if state then
                         local smap = find_block(
                             scan_blocks(data, im.data_start, im.offset + im.size - 1), "SMAP")
@@ -560,33 +635,8 @@ local function parse_room(data, room_offset, data_size)
     --   V5 CDHD (13 bytes): u16 objId, u8 x, y, w, h in 8-pixel units, ...
     --   V6 CDHD (17 bytes): u16 objId, i16 x, y, u16 w, h in pixels, ...
     --   V7/V8 CDHD: u32 version, u16 objId, ... (position is in IMHD)
-    local codes = {}
-    for _, obcd in ipairs(room_blocks) do
-        if obcd.tag == "OBCD" then
-            local inner = scan_blocks(data, obcd.data_start, obcd.offset + obcd.size - 1)
-            local cdhd = find_block(inner, "CDHD")
-            local obna = find_block(inner, "OBNA")
-            local code = {}
-            local n = cdhd and (cdhd.size - 8) or 0
-            if n == 13 then
-                code.obj_id = u16le(data, cdhd.data_start)
-                code.x = u8(data, cdhd.data_start + 2) * 8
-                code.y = u8(data, cdhd.data_start + 3) * 8
-            elseif n == 17 then
-                local function s16(pos) local v = u16le(data, pos); return v >= 0x8000 and v - 0x10000 or v end
-                code.obj_id = u16le(data, cdhd.data_start)
-                code.x = s16(cdhd.data_start + 2)
-                code.y = s16(cdhd.data_start + 4)
-            elseif n >= 6 then
-                code.obj_id = u16le(data, cdhd.data_start + 4)
-            end
-            if obna and code.obj_id then
-                code.name = data:sub(obna.data_start, obna.offset + obna.size - 1)
-                    :gsub("%z.*", ""):gsub("[^\32-\126]", ""):gsub("@+$", "")
-            end
-            if code.obj_id then codes[code.obj_id] = code end
-        end
-    end
+    result.codes = parse_object_codes(data, room_blocks)
+    local codes = result.codes
     for _, obj in ipairs(result.objects) do
         local code = codes[obj.obj_id]
         if code then
@@ -1410,6 +1460,30 @@ local function res_origin(game, state, room_id)
     return origin or nil
 end
 
+-- V8 keeps the object code (OBCD) in the RMSC block that follows ROOM.
+local function read_room_scripts(game, state, room_id)
+    local origin = res_origin(game, state, room_id)
+    if not origin then return nil end
+    local f = file_open(origin.path)
+    if not f then return nil end
+    local function header(offset)
+        local h = xor_decrypt(file_read(f, offset, 8) or "", origin.key)
+        if #h < 8 then return nil end
+        return h:sub(1, 4), u32be(h, 5)
+    end
+    local pos = origin.base
+    local tag, size = header(pos)
+    if tag == "LFLF" then pos = pos + 8; tag, size = header(pos) end
+    local out
+    if tag == "ROOM" then
+        pos = pos + size
+        tag, size = header(pos)
+        if tag == "RMSC" then out = xor_decrypt(file_read(f, pos, size), origin.key) end
+    end
+    file_close(f)
+    return out
+end
+
 -- `res` = { room =, offs = } from a directory block; rel is relative to the resource.
 local function read_res_range(game, state, res, rel, len)
     local origin = res_origin(game, state, res.room)
@@ -2110,28 +2184,75 @@ function engine.load_resource(game_path, resource_id, palette_id)
             { name = "Background", group = "Background", x = 0, y = 0,
               image = image_create_indexed(width, height, pixels, palette) }
         }
-        local placed, unplaced = 0, 0
-        for _, obj in ipairs(room_info.objects or {}) do
+        local codes = room_info.codes
+        if v8 then
+            local rmsc = read_room_scripts(game, state, id.room_id)
+            codes = rmsc and parse_object_codes(rmsc, scan_blocks(rmsc, 9, #rmsc)) or {}
+        end
+
+        -- V8 images carry a name instead of an object id.
+        local function object_id(obj)
+            if v8 then return state.index.object_ids and state.index.object_ids[obj.name] end
+            return obj.obj_id
+        end
+        local states = state.index.object_states
+        local function state_of(oid) return (states and oid and states[oid]) or 0 end
+
+        local by_slot = {}
+        for _, code in pairs(codes) do by_slot[code.order] = code end
+
+        -- ScummVM drawRoomObject: an object with a parent shows only while each
+        -- ancestor is in the state its child asks for.
+        local function parents_allow(code)
+            local seen = 0
+            while code and code.parent and code.parent ~= 0 and seen < 32 do
+                local parent = by_slot[code.parent]
+                if not parent then return true end
+                if band(state_of(parent.obj_id), 0xF) ~= code.parentstate then return false end
+                code, seen = parent, seen + 1
+            end
+            return true
+        end
+
+        -- Sam & Max draws in slot order, every other game in reverse.
+        local forward = game.base_name:upper() == "SAMNMAX"
+        local ordered, unplaced = {}, 0
+        for i, obj in ipairs(room_info.objects or {}) do
+            local code = codes[object_id(obj) or -1]
             if obj.x then
-                placed = placed + 1
-                local label = (obj.name and obj.name ~= "")
-                    and string.format("Object %d: %s", obj.obj_id, obj.name)
-                    or  string.format("Object %d", obj.obj_id)
-                for _, img in ipairs(obj.images) do
-                    local px, w, h = decode_smap(room_data, img.smap_offset, img.smap_size,
-                        img.width, img.height, nil, trans, 256, v8)
-                    if px then
-                        layers[#layers + 1] = {
-                            name    = string.format("%s — state %d", label, img.state),
-                            group   = img.state == 1 and "Objects (state 1)" or "Objects (other states)",
-                            visible = img.state == 1,
-                            x = obj.x, y = obj.y,
-                            image = image_create_indexed(w, h, px, palette, 256)
-                        }
-                    end
-                end
+                ordered[#ordered + 1] = { obj = obj, code = code, slot = code and code.order or (1000 + i) }
             else
                 unplaced = unplaced + 1
+            end
+        end
+        table.sort(ordered, function(a, b)
+            if forward then return a.slot < b.slot end
+            return a.slot > b.slot
+        end)
+
+        local shown = 0
+        for _, entry in ipairs(ordered) do
+            local obj = entry.obj
+            local oid = object_id(obj)
+            local current = state_of(oid)
+            if not parents_allow(entry.code) then current = 0 end
+            local label = (obj.name and obj.name ~= "")
+                and string.format("Object %d: %s", oid or obj.obj_id, obj.name)
+                or  string.format("Object %d", oid or obj.obj_id)
+            for _, img in ipairs(obj.images) do
+                local px, w, h = decode_smap(room_data, img.smap_offset, img.smap_size,
+                    img.width, img.height, nil, trans, 256, v8)
+                if px then
+                    local visible = img.state == current
+                    if visible then shown = shown + 1 end
+                    layers[#layers + 1] = {
+                        name    = string.format("%s — state %d", label, img.state),
+                        group   = visible and "Objects (at game start)" or "Objects (other states)",
+                        visible = visible,
+                        x = obj.x, y = obj.y,
+                        image = image_create_indexed(w, h, px, palette, 256)
+                    }
+                end
             end
         end
         return {
@@ -2140,8 +2261,8 @@ function engine.load_resource(game_path, resource_id, palette_id)
             height = height,
             layers = layers,
             description = string.format(
-                "Room %d%s — composite, %d placed object(s)%s", id.room_id,
-                room_name ~= "" and (" (" .. room_name .. ")") or "", placed,
+                "Room %d%s — composite, %d of %d object(s) shown at game start%s", id.room_id,
+                room_name ~= "" and (" (" .. room_name .. ")") or "", shown, #ordered,
                 unplaced > 0 and string.format(", %d without a position", unplaced) or "")
         }
     end
