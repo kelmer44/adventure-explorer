@@ -421,8 +421,187 @@ local function support(game_path, ctx)
     return ctx.support or nil
 end
 
+-- ============================================================================
+-- Room composites (ScummVM Room::setRoomNumber and Room::update)
+-- ============================================================================
+
+local function layer_pixels(ctx, id)
+    local bytes = get_bytes(ctx, id)
+    if not bytes then return nil end
+    local ok, pixels, olen = pcall(vga_decode, bytes)
+    if ok and pixels and olen >= 61408 then return pixels end
+end
+
+local function composite(game_path, ctx, number, palette_id)
+    local sup = support(game_path, ctx)
+    if not sup then return { type = "text", text = "Room composites need lure.dat in the game folder" } end
+    local room
+    for _, r in ipairs(Extra.parse_rooms(sup.entry(0x3F05))) do
+        if r.number == number then room = r; break end
+    end
+    if not room or not room.layers[1] then return nil end
+    local W, H = 320, 192
+    local raw = {}
+    for i, id in ipairs(room.layers) do
+        raw[i] = layer_pixels(ctx, id)
+        if not raw[i] then return nil end
+    end
+
+    -- Which 32x32 cells each picture uses, on the 18x14 grid (4 off-screen cells).
+    local cells = {}
+    for i = 1, #raw do
+        local grid = {}
+        for cy = 0, 5 do
+            for cx = 0, 9 do
+                local used = i == 1
+                for y = cy * 32, cy * 32 + 31 do
+                    if used then break end
+                    for x = cx * 32, cx * 32 + 31 do
+                        if (raw[i][y * W + x + 1] or 0) ~= 0 then used = true; break end
+                    end
+                end
+                if used then grid[(cy + 4) * 18 + cx + 4] = true end
+            end
+        end
+        cells[i] = grid
+    end
+
+    -- blockMerge: later pictures are painted onto earlier ones.
+    for a = 1, #raw - 1 do
+        for b = a + 1, #raw do
+            for cy = 0, 5 do
+                for cx = 0, 9 do
+                    local cell = (cy + 4) * 18 + cx + 4
+                    if cells[a][cell] and cells[b][cell] then
+                        for y = cy * 32, cy * 32 + 31 do
+                            for x = cx * 32, cx * 32 + 31 do
+                                local v = raw[b][y * W + x + 1] or 0
+                                if v ~= 0 then raw[a][y * W + x + 1] = v end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local palette = palette_from_rgb64(sup.entry(0x3F01)) or {}
+    local pid = palette_id and parse_id(palette_id, "lure_pal_") or palette_id_for(ctx, room.layers[1])
+    local own = pid and palette_from_rgb64(get_bytes(ctx, pid))
+    if own then
+        for i = 1, math.floor(#get_bytes(ctx, pid) / 3) * 3 do palette[i] = own[i] end
+    end
+    -- Resources::insertPaletteSubset: the shared character colours (0x3F02)
+    -- go to entries 129-188 and 220-227.
+    local subset = palette_from_rgb64(sup.entry(0x3F02))
+    if subset then
+        for i = 0, 68 * 3 - 1 do
+            local entry = math.floor(i / 3)
+            local to = entry < 60 and 129 + entry or 160 + entry
+            palette[to * 3 + i % 3 + 1] = subset[i + 1]
+        end
+    end
+
+    local background = {}
+    for i = 1, W * H do background[i] = raw[1][i] or 0 end
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0,
+        image = image_create_indexed(W, H, background, palette) } }
+
+    local anims = Extra.parse_anims(sup.entry(0x3F0B))
+    local doors = Extra.parse_joins(sup.entry(0x3F0A))
+    local drawn = {}
+    for order, h in ipairs(Extra.parse_placed(sup.entry(0x3F07))) do
+        local a = anims[h.anim]
+        if h.id < 0x7530 and h.room == number and h.layer >= 1 and h.layer <= 3 and h.anim ~= 0
+                and a and ctx.entries[a.anim_id] and h.width >= 2 and h.height >= 1
+                and h.width <= 320 and h.height <= 200 then
+            h.order, h.flags, h.anim_id = order, a.flags, a.anim_id
+            drawn[#drawn + 1] = h
+        end
+    end
+    -- Layer 3 first, then layer 1 from back to front, then layer 2.
+    local rank = { [3] = 1, [1] = 2, [2] = 3 }
+    table.sort(drawn, function(a, b)
+        if rank[a.layer] ~= rank[b.layer] then return rank[a.layer] < rank[b.layer] end
+        if a.layer == 1 and a.y + a.height_copy ~= b.y + b.height_copy then
+            return a.y + a.height_copy < b.y + b.height_copy
+        end
+        return a.order < b.order
+    end)
+
+    -- Hide the parts of a sprite that foreground scenery covers (Room::addLayers).
+    local function occlude(h, px, width)
+        if h.layer == 2 then return end
+        local sx, sy = h.x + 128, h.y + 128 - 8
+        local x1, x2 = math.floor(sx / 32), math.floor((sx + h.width) / 32)
+        local y2 = math.floor((sy + h.height_copy - 1) / 32)
+        local y1 = math.floor(sy / 32)
+        if x1 < 0 or y2 < 0 then return end
+        for gx = x1, x2 do
+            local first = 2
+            while raw[first] and not cells[first][y2 * 18 + gx] do first = first + 1 end
+            if gx >= 4 and gx <= 13 and raw[first] then
+                local level = first
+                for gy = y2 - 4, math.max(y2 - 4 - (y2 - y1), 0), -1 do
+                    while raw[level] and not cells[level][(gy + 4) * 18 + gx] do level = level + 1 end
+                    if not raw[level] then break end
+                    for y = gy * 32, math.min(gy * 32 + 31, H - 1) do
+                        for x = (gx - 4) * 32, (gx - 4) * 32 + 31 do
+                            local lx, ly = x - h.x, y - (h.y - 8)
+                            if lx >= 0 and lx < width and ly >= 0 and ly < h.height
+                                    and (raw[level][y * W + x + 1] or 0) ~= 0 then
+                                px[ly * width + lx + 1] = h.color
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local shown, total = 0, 0
+    for _, h in ipairs(drawn) do
+        local frames = Extra.anim_frames(get_bytes(ctx, h.anim_id), h.width, h.height, h.color, h.flags)
+        if frames and #frames > 0 then
+            local width = math.floor(h.width / 2) * 2
+            local frame = frames[(doors[h.id] or 0) + 1] or frames[1]
+            local px = {}
+            for i = 1, width * h.height do px[i] = frame[i] or h.color end
+            occlude(h, px, width)
+            -- Characters move; hotspots that a script or condition brings in
+            -- later are not there when the game starts.
+            local actor = h.id < 0x408
+            local visible = not actor and not h.suppressed and h.script == 0
+                and h.load ~= 1 and h.load ~= 2 and h.load ~= 5
+            local name = h.name_id ~= 0 and Extra.decode(sup.tables, sup.codes, sup.names, h.name_id)
+            name = name and name ~= "" and Extra.to_unicode(name) or "Hotspot"
+            total = total + 1
+            if visible then shown = shown + 1 end
+            layers[#layers + 1] = { name = string.format("%s (%04x)", name, h.id),
+                group = visible and "Objects (at game start)" or actor and "Characters" or "Objects (hidden)",
+                visible = visible, x = h.x, y = h.y - 8,
+                image = image_create_indexed(width, h.height, px, palette, h.color) }
+        end
+    end
+    return { type = "composite", width = W, height = H, layers = layers,
+        description = string.format("Room %d — composite, %d of %d sprite(s) shown at game start",
+            number, shown, total) }
+end
+
 function engine.extra_resources(game_path, ctx)
     local out = {}
+    local sup_rooms = support(game_path, ctx)
+    if sup_rooms then
+        local leaves = {}
+        for _, r in ipairs(Extra.parse_rooms(sup_rooms.entry(0x3F05))) do
+            if r.layers[1] and ctx.entries[r.layers[1]] then
+                leaves[#leaves + 1] = { id = "lure_room_" .. r.number, type = "composite",
+                    name = string.format("Room %d — Composite", r.number) }
+            end
+        end
+        if #leaves > 0 then out[#out + 1] = { id = "lure_rooms", type = "category", children = leaves,
+            name = string.format("Room composites (%d)", #leaves) } end
+    end
     local banks = {}
     for _, bank in ipairs(Extra.BANKS) do
         local list = Extra.bank_entries(get_bytes(ctx, bank.id))
@@ -543,6 +722,8 @@ local function load_palette_bytes(ctx, id)
 end
 
 function engine.load_resource(game_path, resource_id, palette_id)
+    local room = resource_id:match("^lure_room_(%d+)$")
+    if room then return composite(game_path, build(game_path), tonumber(room), palette_id) end
     if resource_id:match("^lure_snd_") or resource_id:match("^lure_txt_") or resource_id:match("^lure_anim_") then
         return load_extra(game_path, resource_id)
     end

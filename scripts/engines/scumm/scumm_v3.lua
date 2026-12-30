@@ -22,7 +22,9 @@ local function index(path)
     local d = decrypt(read(path .. "/00.LFL"))
     if not d or #d < 4 or W(d, 1) ~= 0x0100 then return nil end
     local p = 5 + W(d, 3) * 4
-    local out = {}
+    -- Global objects: three class bytes, then owner (low) and state (high).
+    local out = { states = {} }
+    for n = 0, W(d, 3) - 1 do out.states[n] = math.floor(d:byte(8 + n * 4) / 16) end
     for _, kind in ipairs({ "rooms", "costumes", "scripts", "sounds" }) do
         local n = d:byte(p)
         if not n or n == 255 or p + n * 3 > #d then return nil end
@@ -71,7 +73,8 @@ end
 
 -- EGA strips have a u16 size and u16 relative strip offsets. Runs walk down
 -- columns; repeat-previous-column and alternating-nibble runs differ from V2.
-local function bitmap(d, start, w, h)
+-- backdrop(y) gives the colour left of the image, which the first column can copy.
+local function bitmap(d, start, w, h, backdrop)
     local size = W(d, start + 1)
     assert(size >= 2 + w / 8 * 2 and start + size <= #d, "Invalid V3 bitmap size")
     local pixels = {}
@@ -100,7 +103,7 @@ local function bitmap(d, start, w, h)
                 elseif previous then
                     -- Object overlays can copy the scene just outside their
                     -- left edge. Standalone previews have a black backdrop.
-                    color = x > 0 and pixels[y * w + x] or 0
+                    color = x > 0 and pixels[y * w + x] or (backdrop and backdrop(y)) or 0
                 end
                 pixels[y * w + x + 1] = color
                 drawn = drawn + 1
@@ -147,6 +150,67 @@ local function objects(d, info)
         end
     end
     return out
+end
+
+-- Every object record, with art or not: ScummVM draws an object only while it
+-- has a state and each parent is in the state the child asks for.
+local function object_codes(d, info)
+    local n, out = d:byte(21), {}
+    for i = 0, n - 1 do
+        local code = W(d, 30 + n * 2 + i * 2)
+        if code >= 2 and code + 16 <= info.size then
+            out[i] = { id = W(d, code + 5), x = d:byte(code + 8) * 8, y = d:byte(code + 9) % 128 * 8,
+                parentstate = d:byte(code + 9) >= 128 and 1 or 0, parent = d:byte(code + 11) }
+        end
+    end
+    return out
+end
+
+local function composite(d, info, states, pal, room)
+    local codes = object_codes(d, info)
+    local function state(code) return states[code.id] or 0 end
+    local function shown(code)
+        if state(code) == 0 then return false end
+        local seen = 0
+        while code.parent ~= 0 and seen < 32 do
+            local parent = codes[code.parent - 1]
+            if not parent then return true end
+            if state(parent) ~= code.parentstate then return false end
+            code, seen = parent, seen + 1
+        end
+        return true
+    end
+
+    local canvas = bitmap(d, info.image, info.w, info.h)
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0,
+        image = image_create_indexed(info.w, info.h, canvas, pal) } }
+    local list = objects(d, info)
+    local count = 0
+    -- The game draws from the last slot to the first.
+    for i = #list, 1, -1 do
+        local obj = list[i]
+        local code = codes[obj.slot]
+        local visible = shown(code)
+        local pixels = bitmap(d, obj.image, obj.w, obj.h, function(y)
+            local x, cy = code.x - 1, code.y + y
+            if x >= 0 and x < info.w and cy < info.h then return canvas[cy * info.w + x + 1] end
+        end)
+        if visible then
+            count = count + 1
+            for y = 0, math.min(obj.h, info.h - code.y) - 1 do
+                for x = 0, math.min(obj.w, info.w - code.x) - 1 do
+                    canvas[(code.y + y) * info.w + code.x + x + 1] = pixels[y * obj.w + x + 1]
+                end
+            end
+        end
+        layers[#layers + 1] = { name = "Object " .. obj.id,
+            group = visible and "Objects (at game start)" or "Objects (hidden)",
+            visible = visible, x = code.x, y = code.y,
+            image = image_create_indexed(obj.w, obj.h, pixels, pal) }
+    end
+    return { type = "composite", width = info.w, height = info.h, layers = layers,
+        description = string.format("Room %d — composite, %d of %d object(s) shown at game start",
+            room, count, #list) }
 end
 
 local function costume(path, entry)
@@ -198,8 +262,11 @@ function V.get_resources(path)
                     sprites[#sprites + 1] = { id = "v3:obj:" .. id .. ":" .. obj.slot,
                         name = "Object " .. obj.id, type = "image" }
                 end
-                if #sprites > 0 then children[#children + 1] = { id = "v3:objects:" .. id,
-                    name = "Object sprites", type = "category", children = sprites } end
+                if #sprites > 0 then
+                    table.insert(children, 2, { id = "v3:comp:" .. id, name = "Composite", type = "composite" })
+                    children[#children + 1] = { id = "v3:objects:" .. id,
+                        name = "Object sprites", type = "category", children = sprites }
+                end
                 rooms[#rooms + 1] = { id = "v3:room:" .. id,
                     name = string.format("Room %d (%dx%d)", id, info.w, info.h),
                     type = "category", children = children }
@@ -266,6 +333,13 @@ function V.load_resource(path, id, palette_id)
         local snd = sound_create_scumm_ad(payload, is_loom(path))
         return snd and { type = "sound", sound = snd, description = string.format(
             "SCUMM V3 sound %d — AdLib effect (Nuked OPL3 emulation)", number) }
+    end
+    if kind == "comp" then
+        local idx = index(path)
+        if not idx or not idx.rooms[number] then return nil end
+        local d = room_file(path, number)
+        local info = room_info(d)
+        return info and composite(d, info, idx.states, pal, number)
     end
     if kind == "bg" or kind == "obj" then
         local idx = index(path)

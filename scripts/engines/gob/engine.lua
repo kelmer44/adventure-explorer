@@ -936,6 +936,245 @@ local function make_background(game_path, scene, palette_id)
     end
 end
 
+-- ============================================================================
+-- Room composites for the first Gobliiins (its .AVO map files).
+-- The room script names the animations it loads (o1_loadAnim) and the map file
+-- gives every object's position and state; frame 0 of each is what the game
+-- draws on entering (ScummVM Map_v1::loadMapObjects, Goblin_v1::placeObject).
+-- Objects that scripts move later still appear where the map puts them.
+-- ============================================================================
+
+local function room_animations(scene)
+    local anims = {}
+    local tot, stop = scene.tot, scene.parsed.script_end
+    for pos = 129, stop - 16 do
+        if tot:byte(pos) == 0x10 then
+            local slot, p = constant_expr(tot, pos + 1, stop)
+            if slot and slot >= 0 and slot < 10 and not anims[slot] and p + 3 <= stop then
+                local count, res = i16le(tot, p), i16le(tot, p + 2)
+                local blob = count > 0 and count <= 7 and p + 3 + count * 8 <= stop
+                    and res >= 0 and scene_blob(scene, res)
+                if blob and #blob > 2 then
+                    local pictures = {}
+                    for i = 0, count - 1 do
+                        local at = p + 4 + i * 8
+                        local pieces = scene_blob(scene, i16le(tot, at))
+                        pictures[i] = { pieces = pieces, sprite = i16le(tot, at + 6) }
+                    end
+                    anims[slot] = { blob = blob, pictures = pictures }
+                end
+            end
+        end
+    end
+    return anims
+end
+
+-- The room picture: layer 0 of the script's first static scenery
+-- (o1_loadStatic, Scenery::renderStatic) is a full sprite plus placed pieces.
+local function room_static(scene)
+    local tot, stop = scene.tot, scene.parsed.script_end
+    for pos = 129, stop - 16 do
+        if tot:byte(pos) == 0x1A then
+            local slot, p = constant_expr(tot, pos + 1, stop)
+            local backs = slot and slot >= 0 and slot < 10 and p + 1 <= stop and i16le(tot, p)
+            local at = backs and backs > 0 and backs <= 10 and p + 2 + backs * 2
+            if at and at + 3 <= stop then
+                local back, count, res = i16le(tot, p + 2), i16le(tot, at), i16le(tot, at + 2)
+                local item = back >= 0 and scene_item(scene, back)
+                local blob = count > 0 and count <= 7 and at + 3 + count * 8 <= stop
+                    and res >= 0 and scene_blob(scene, res)
+                if item and item.w >= 320 and item.h >= 100 and blob and #blob > 8 then
+                    local pictures = {}
+                    for i = 0, count - 1 do
+                        local e = at + 4 + i * 8
+                        pictures[i] = { pieces = scene_blob(scene, i16le(tot, e)), sprite = i16le(tot, e + 6) }
+                    end
+                    local layer = u16le(blob, 3) + 1
+                    local planes = layer + 3 <= #blob and i16le(blob, layer + 2) or 0
+                    local parts = {}
+                    for order = 0, 11 do
+                        for j = 0, planes - 1 do
+                            local q = layer + 4 + j * 8
+                            if q + 7 <= #blob and u8(blob, q + 2) == order then
+                                local picture = pictures[u8(blob, q) - 1]
+                                local b = u8(blob, q + 1) * 8 + 1
+                                if picture and picture.pieces and b + 7 <= #picture.pieces then
+                                    parts[#parts + 1] = { sprite = picture.sprite,
+                                        x = i16le(blob, q + 3), y = i16le(blob, q + 5),
+                                        left = i16le(picture.pieces, b), right = i16le(picture.pieces, b + 2),
+                                        top = i16le(picture.pieces, b + 4), bottom = i16le(picture.pieces, b + 6) }
+                                end
+                            end
+                        end
+                    end
+                    return back, parts
+                end
+            end
+        end
+    end
+end
+
+-- Sprite pieces making up frame 0 of one animation layer, placed at x, y.
+local function first_frame(anim, layer, x, y)
+    local blob = anim.blob
+    if layer >= i16le(blob, 1) then return nil end
+    local at = u16le(blob, 3 + layer * 2) + 1
+    if at + 12 > #blob then return nil end
+    local pos = at + 13 -- unknown, posX, posY, deltaX, deltaY, transp, frames
+    local parts = {}
+    while pos + 4 <= #blob do
+        local pict, piece = u8(blob, pos), u8(blob, pos + 1)
+        local dx, dy = u8(blob, pos + 2), u8(blob, pos + 3)
+        if dx > 127 then dx = dx - 256 end
+        if dy > 127 then dy = dy - 256 end
+        local high_x, high_y = math.floor(pict / 64), math.floor(pict / 16) % 4
+        dx = dx >= 0 and dx + high_x * 128 or dx - high_x * 128
+        dy = dy >= 0 and dy + high_y * 128 or dy - high_y * 128
+        local picture = anim.pictures[pict % 16 - 1]
+        if picture and picture.pieces and piece * 8 + 8 <= #picture.pieces then
+            local b = piece * 8 + 1
+            parts[#parts + 1] = { sprite = picture.sprite, x = x + dx, y = y + dy,
+                left = i16le(picture.pieces, b), right = i16le(picture.pieces, b + 2),
+                top = i16le(picture.pieces, b + 4), bottom = i16le(picture.pieces, b + 6) }
+        end
+        if u8(blob, pos + 4) ~= 1 then break end
+        pos = pos + 5
+    end
+    return parts
+end
+
+-- Objects and goblins of an .AVO map with their starting position and state.
+local function map_objects(avo)
+    local pos = 26 * 28 * 2 + 40 * 4 + 20 * 3 + 132 + 1
+    local function word()
+        if pos + 1 > #avo then return 0 end
+        local v = u16le(avo, pos); pos = pos + 2; return v
+    end
+    for _ = 1, 3 do
+        local n = word(); pos = pos + n * 14
+    end
+    local sounds = word(); pos = pos + sounds * 14 + 28
+    local gob_count, obj_count = word(), word()
+    local function placements(n)
+        local list = {}
+        for i = 1, n do list[i] = { x = word(), y = word(), order = word(), state = word() } end
+        return list
+    end
+    local goblins, objects = placements(gob_count), placements(obj_count)
+    local function states(list)
+        local n = word()
+        for i = 1, math.min(n, #list) do
+            local used = {}
+            for k = 0, 239 do
+                if pos + 3 <= #avo and u32le(avo, pos) ~= 0 then used[#used + 1] = k end
+                pos = pos + 4
+            end
+            pos = pos + 162
+            for _, k in ipairs(used) do
+                if k == list[i].state * 6 and pos + 3 <= #avo then
+                    list[i].animation, list[i].layer = u16le(avo, pos), u16le(avo, pos + 2)
+                end
+                pos = pos + 30
+            end
+        end
+    end
+    states(goblins)
+    states(objects)
+    return goblins, objects
+end
+
+local function room_composite(game_path, scene, palette_id)
+    local avo = read_game_file(game_path, scene.name .. ".AVO")
+    if not scene.parsed then return nil end
+    local back, planes = room_static(scene)
+    local background, width, height, palette
+    if back then
+        local item, pixels = scene_item(scene, back), scene_pixels(scene, back)
+        if pixels then
+            width, height = item.w, item.h
+            palette = scene_palette(game_path, scene, back, palette_id)
+            background = image_create_indexed(width, height, pixels, palette)
+        end
+    end
+    if not background then
+        planes = {}
+        background, width, height = make_background(game_path, scene, palette_id)
+        if not background then return nil end
+        local placements = background_placements(scene)
+        palette = scene_palette(game_path, scene,
+            placements[#placements] and placements[#placements].id or 0, palette_id)
+    end
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0, image = background } }
+    local anims, sprites = room_animations(scene), {}
+    local drawn = 0
+
+    local function paint(name, group, parts, visible)
+        local x1, y1, x2, y2 = width, height, -1, -1
+        local set = {}
+        for _, part in ipairs(parts) do
+            local sprite = sprites[part.sprite]
+            if sprite == nil then
+                local item = scene_item(scene, part.sprite)
+                local pixels = scene_pixels(scene, part.sprite)
+                sprite = pixels and { w = item.w, h = item.h, pixels = pixels } or false
+                sprites[part.sprite] = sprite
+            end
+            if sprite then
+                for row = 0, part.bottom - part.top do
+                    for col = 0, part.right - part.left do
+                        local sx, sy = part.left + col, part.top + row
+                        local dx, dy = part.x + col, part.y + row
+                        if sx >= 0 and sx < sprite.w and sy >= 0 and sy < sprite.h
+                                and dx >= 0 and dx < width and dy >= 0 and dy < height then
+                            local v = sprite.pixels[sy * sprite.w + sx + 1] or 0
+                            if v ~= 0 then
+                                set[dy * width + dx] = v
+                                x1, y1 = math.min(x1, dx), math.min(y1, dy)
+                                x2, y2 = math.max(x2, dx), math.max(y2, dy)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if x2 < x1 then return end
+        local w, h, pixels = x2 - x1 + 1, y2 - y1 + 1, {}
+        for row = 0, h - 1 do
+            for col = 0, w - 1 do
+                pixels[row * w + col + 1] = set[(y1 + row) * width + x1 + col] or 0
+            end
+        end
+        layers[#layers + 1] = { name = name, group = group, x = x1, y = y1, visible = visible,
+            image = image_create_indexed(w, h, pixels, palette, 0), order = y2 }
+        return true
+    end
+
+    for i, part in ipairs(planes) do paint("Scenery piece " .. i, "Scenery", { part }, true) end
+    local first_object = #layers + 1
+
+    local function add(name, group, object, visible)
+        local anim = object.animation and anims[object.animation]
+        local parts = anim and first_frame(anim, object.layer, object.x, object.y)
+        if parts and paint(name, group, parts, visible) then drawn = drawn + 1 end
+    end
+
+    local goblins, objects = {}, {}
+    if avo then goblins, objects = map_objects(avo) end
+    for i, object in ipairs(objects) do add("Object " .. (i - 1), "Objects", object, true) end
+    for i, goblin in ipairs(goblins) do add("Goblin " .. (i - 1), "Goblins", goblin, i <= 3) end
+    -- The game draws from the back, by each sprite's bottom edge.
+    local order = {}
+    for i = first_object, #layers do order[#order + 1] = { layer = layers[i], index = i } end
+    table.sort(order, function(a, b)
+        if a.layer.order ~= b.layer.order then return a.layer.order < b.layer.order end
+        return a.index < b.index
+    end)
+    for i, entry in ipairs(order) do layers[first_object + i - 1] = entry.layer end
+    return { type = "composite", width = width, height = height, layers = layers,
+        description = string.format("%s - %d object(s) and goblin(s) at their starting positions",
+            scene.name, drawn) }
+end
+
 function engine.detect(game_path)
     for _, file in ipairs(archives_for(game_path)) do
         local archive = read_stk(game_path, file)
@@ -1084,6 +1323,10 @@ function engine.get_resources(game_path)
         if #images > 0 then
             local children = { { id = "bg_" .. name, name = name .. " background", type = "image" } }
             _nodes["bg_" .. name] = { scene = name, background = true }
+            if read_game_file(game_path, name .. ".AVO") then
+                children[#children + 1] = { id = "comp_" .. name, name = name .. " composite", type = "composite" }
+                _nodes["comp_" .. name] = { scene = name, composite = true }
+            end
             for _, node in ipairs(images) do children[#children + 1] = node end
             if #palettes > 0 then children[#children + 1] = { id = "palettes_" .. name, name = "Palettes", type = "category", children = palettes } end
             categories[#categories + 1] = { id = "scene_" .. name, name = name, type = "category", children = children }
@@ -1150,6 +1393,7 @@ function engine.load_resource(game_path, resource_id, palette_id)
         for y = 0, 127 do for x = 0, 127 do px[y * 128 + x + 1] = math.floor(y / 8) * 16 + math.floor(x / 8) end end
         return { type = "image", image = render_sprite(px, 128, 128, pal), description = resource_id }
     end
+    if node.composite then return room_composite(game_path, scene, palette_id) end
     if node.background then
         local img, w, h = make_background(game_path, scene, palette_id)
         if not img then return nil end

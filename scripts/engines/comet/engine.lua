@@ -1311,6 +1311,30 @@ function engine.get_resources(game_path)
         end
     end
 
+    -- Scene composites, one per background/decoration pair
+    local composites = {}
+    for _, pak_name in ipairs(pak_files) do
+        local module = pak_name:lower():match("^d(%d+)%.pak$")
+        local f = module and file_open(game_path .. "/" .. pak_name)
+        if f then
+            local entries = parse_pak_entries(f) or {}
+            file_close(f)
+            local present = {}
+            for _, e in ipairs(entries) do present[e.index] = true end
+            for _, e in ipairs(entries) do
+                if e.index % 2 == 0 and present[e.index + 1] and e.uncomp_size == 64000 then
+                    composites[#composites + 1] = { id = string.format("comp_%s_%d", pak_name, e.index),
+                        name = string.format("Module %s scene %d - Composite", module, math.floor(e.index / 2)),
+                        type = "composite" }
+                end
+            end
+        end
+    end
+    if #composites > 0 then
+        resources[#resources + 1] = { id = "composites", type = "category", children = composites,
+            name = string.format("Scene composites (%d)", #composites) }
+    end
+
     -- --- NAR narration files (CD version) ---
     local nar_files = {}
     local function add_nars(dir, prefix)
@@ -1519,8 +1543,158 @@ end
 -- Resource loading
 -- ============================================================================
 
+-- ============================================================================
+-- Scene composites: dNN.pak holds pairs of background and decoration. The game
+-- draws element 0 of the decoration over the background, command by command
+-- (ScummVM CometEngine::enqueueSceneDecorationForDrawing).
+-- ============================================================================
+
+local function element_by_index(anim, index)
+    for _, e in ipairs(anim.elements) do
+        if e.index == index then return e end
+    end
+end
+
+-- Draws one command through plot(x, y, colour).
+local function draw_command(anim, cels, cmd, x, y, flags, plot, depth)
+    local mx = math.floor(flags / 128) % 2 == 1
+    local my = math.floor(flags / 32) % 2 == 1
+    local pts = {}
+    for i, p in ipairs(cmd.points) do
+        pts[i] = { x = x + (mx and -p.x or p.x), y = y + (my and -p.y or p.y) }
+    end
+    if #pts == 0 then return end
+    local index = (cmd.arg1 + cmd.arg2 * 256) % 4096
+
+    local function hline(x1, row, x2, color)
+        if x1 > x2 then x1, x2 = x2, x1 end
+        for px = math.max(x1, 0), math.min(x2, 319) do plot(px, row, color) end
+    end
+    local function line(a, b, color)
+        local dx, dy = b.x - a.x, b.y - a.y
+        local n = math.max(math.abs(dx), math.abs(dy), 1)
+        for i = 0, n do
+            plot(a.x + math.floor(dx * i / n + 0.5), a.y + math.floor(dy * i / n + 0.5), color)
+        end
+    end
+
+    if cmd.cmd == 0 then
+        local sub = depth < 8 and element_by_index(anim, index)
+        if sub then
+            -- Mirror bits add up as elements nest.
+            local inherited = bit32.bor(sub.flags, bit32.band(flags, 0xA0), bit32.band(cmd.arg2, 0xA0))
+            for _, c in ipairs(sub.commands) do
+                draw_command(anim, cels, c, pts[1].x, pts[1].y, inherited, plot, depth + 1)
+            end
+        end
+    elseif cmd.cmd == 1 then
+        local cel = cels[index]
+        if not cel then return end
+        local cx, cy = pts[1].x, pts[1].y
+        if mx then cx = cx - cel.width end
+        if my then cy = cy + cel.height end
+        local mirror = bit32.band(bit32.bxor(flags, cmd.arg2 % 256, math.floor(cel.flags / 256)), 0x80) ~= 0
+        local px = decompress_cel_sprite(anim.raw_data, cel.data_pos, cel.width, cel.height)
+        cy = cy - cel.height + 1
+        for sy = 0, cel.height - 1 do
+            for sx = 0, cel.width - 1 do
+                local v = px[sy * cel.width + (mirror and cel.width - 1 - sx or sx) + 1]
+                if v ~= 0 then plot(cx + sx, cy + sy, v) end
+            end
+        end
+    elseif cmd.cmd == 4 then
+        -- Fill (arg2) with an outline (arg1) unless it is 255.
+        local top, bottom = 199, 0
+        for _, p in ipairs(pts) do
+            top, bottom = math.min(top, p.y), math.max(bottom, p.y)
+        end
+        for row = math.max(top, 0), math.min(bottom, 199) do
+            local low, high
+            for i, a in ipairs(pts) do
+                local b = pts[i % #pts + 1]
+                if row >= math.min(a.y, b.y) and row <= math.max(a.y, b.y) then
+                    local ends = a.y == b.y and { a.x, b.x }
+                        or { a.x + math.floor((b.x - a.x) * (row - a.y) / (b.y - a.y) + 0.5) }
+                    for _, v in ipairs(ends) do
+                        low, high = math.min(low or v, v), math.max(high or v, v)
+                    end
+                end
+            end
+            if low then hline(low, row, high, cmd.arg2) end
+        end
+        if cmd.arg1 ~= 255 then
+            for i, a in ipairs(pts) do line(a, pts[i % #pts + 1], cmd.arg1) end
+        end
+    elseif cmd.cmd == 5 and pts[2] then
+        local x1, x2 = math.min(pts[1].x, pts[2].x), math.max(pts[1].x, pts[2].x)
+        local y1, y2 = math.min(pts[1].y, pts[2].y), math.max(pts[1].y, pts[2].y)
+        for row = y1, y2 do hline(x1, row, x2, cmd.arg2) end
+        if cmd.arg1 ~= 255 then
+            hline(x1, y1, x2, cmd.arg1); hline(x1, y2, x2, cmd.arg1)
+            line({ x = x1, y = y1 }, { x = x1, y = y2 }, cmd.arg1)
+            line({ x = x2, y = y1 }, { x = x2, y = y2 }, cmd.arg1)
+        end
+    elseif cmd.cmd == 6 or cmd.cmd == 8 or cmd.cmd == 9 then
+        for i = 1, #pts - 1 do line(pts[i], pts[i + 1], cmd.arg2) end
+    elseif cmd.cmd == 7 then
+        for _, p in ipairs(pts) do plot(p.x, p.y, cmd.arg2) end
+    end
+end
+
+local function scene_composite(game_path, pak_name, index)
+    local f = file_open(game_path .. "/" .. pak_name)
+    if not f then return nil end
+    local background = extract_pak_by_index(f, index)
+    local decoration = extract_pak_by_index(f, index + 1)
+    file_close(f)
+    if not background or #background ~= 64000 then return nil end
+    local palette = get_or_make_palette(game_path)
+    local base = {}
+    for i = 1, 64000 do base[i] = background:byte(i) end
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0,
+        image = image_create_indexed(320, 200, base, palette) } }
+
+    local anim = decoration and #decoration >= 16 and parse_animation(decoration)
+    local element = anim and element_by_index(anim, 0)
+    if element then
+        anim.raw_data = decoration
+        local cels = {}
+        for _, c in ipairs(anim.cels) do cels[c.index] = c end
+        for n, cmd in ipairs(element.commands) do
+            local set, used = {}, {}
+            local x1, y1, x2, y2 = 320, 200, -1, -1
+            draw_command(anim, cels, cmd, 0, 0, element.flags, function(px, py, color)
+                if px < 0 or px > 319 or py < 0 or py > 199 then return end
+                set[py * 320 + px] = color
+                used[color] = true
+                x1, y1 = math.min(x1, px), math.min(y1, py)
+                x2, y2 = math.max(x2, px), math.max(y2, py)
+            end, 0)
+            if x2 >= x1 then
+                local empty = 0
+                while used[empty] and empty < 255 do empty = empty + 1 end
+                local w, h = x2 - x1 + 1, y2 - y1 + 1
+                local pixels = {}
+                for ty = 0, h - 1 do
+                    for tx = 0, w - 1 do
+                        pixels[ty * w + tx + 1] = set[(y1 + ty) * 320 + x1 + tx] or empty
+                    end
+                end
+                layers[#layers + 1] = { name = string.format("Scenery piece %d", n),
+                    group = "Scenery", x = x1, y = y1,
+                    image = image_create_indexed(w, h, pixels, palette, empty) }
+            end
+        end
+    end
+    return { type = "composite", width = 320, height = 200, layers = layers,
+        description = string.format("%s - scene %d, %d scenery piece(s)",
+            pak_name, math.floor(index / 2), #layers - 1) }
+end
+
 function engine.load_resource(game_path, resource_id)
     game_path = resolve_root(game_path) or game_path
+    local comp_pak, comp_index = resource_id:match("^comp_(.+)_(%d+)$")
+    if comp_pak then return scene_composite(game_path, comp_pak, tonumber(comp_index)) end
     -- Floppy RES.PAK sub-resource
     local sub_idx = resource_id:match("^respak_sub_(%d+)$")
     if sub_idx then

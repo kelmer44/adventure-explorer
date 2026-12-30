@@ -150,7 +150,8 @@ local function room_objects(data, room)
         result[#result + 1] = { index = i, id = u16le(data, code + 5), name = dos_text(name),
             x = data:byte(code + 8) * 8, y = data:byte(code + 9) % 128 * 8,
             width = data:byte(code + 10) * 8, height = math.floor(data:byte(code + 14) / 8) * 8,
-            parent = data:byte(code + 11), walk_x = data:byte(code + 12) * 8,
+            parent = data:byte(code + 11), parentstate = data:byte(code + 9) >= 128 and 8 or 0,
+            walk_x = data:byte(code + 12) * 8,
             walk_y = data:byte(code + 13) % 32 * 8, direction = data:byte(code + 14) % 8,
             image = image, image_end = image_end }
     end
@@ -167,6 +168,14 @@ local function object_pixels(data, obj)
     local mask = decode_v2_mask(block, pos, obj.width, obj.height)
     if not mask then return nil end
     return pixels, mask
+end
+
+-- Initial object states: one byte per object, state in the high nibble.
+local function object_states(game_path)
+    local data = read_file(game_path .. "/00.LFL")
+    local states = {}
+    for n = 0, u16le(data, 3) - 1 do states[n] = math.floor(data:byte(5 + n) / 16) end
+    return states
 end
 
 local function load_room(game_path, id)
@@ -208,11 +217,51 @@ local function image_result(pixels, width, height, description, mask)
         description = description }
 end
 
+-- ScummVM draws a V2 object while bit 3 of its state is set and each parent
+-- agrees with the bit its child asks for, from the last object to the first.
+local function composite(data, room, entries, states, id)
+    local function on(obj) return (states[obj.id] or 0) >= 8 and 8 or 0 end
+    local function shown(obj)
+        if on(obj) == 0 then return false end
+        local seen = 0
+        while obj.parent ~= 0 and seen < 32 do
+            local parent = entries[obj.parent]
+            if not parent then return true end
+            if on(parent) ~= obj.parentstate then return false end
+            obj, seen = parent, seen + 1
+        end
+        return true
+    end
+    local pal = make_ega_palette()
+    local background = decode_v2_bitmap(data, room.im00_offs + 1, room.width, room.height)
+    if not background then return { type = "text", text = "Invalid or truncated room " .. id } end
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0,
+        image = image_create_indexed(room.width, room.height, background, pal) } }
+    local count, total = 0, 0
+    for i = #entries, 1, -1 do
+        local obj = entries[i]
+        local pixels = object_pixels(data, obj)
+        if pixels then
+            local visible = shown(obj)
+            total = total + 1
+            if visible then count = count + 1 end
+            layers[#layers + 1] = { name = object_label(obj),
+                group = visible and "Objects (at game start)" or "Objects (hidden)",
+                visible = visible, x = obj.x, y = obj.y,
+                image = image_create_indexed(obj.width, obj.height, pixels, pal) }
+        end
+    end
+    return { type = "composite", width = room.width, height = room.height, layers = layers,
+        description = string.format("Room %d — composite, %d of %d object(s) shown at game start",
+            id, count, total) }
+end
+
 function engine.detect(game_path) return is_v2_lfl(game_path) end
 function engine.get_resources(game_path)
     if not engine.detect(game_path) then return {} end
     local rooms = { id = "rooms", name = "Room Backgrounds", type = "category", children = {} }
     local objects = { id = "objects", name = "Object Sprites", type = "category", children = {} }
+    local composites = { id = "composites", name = "Room Composites", type = "category", children = {} }
     local masks = { id = "masks", name = "Occlusion Masks", type = "category", children = {} }
     local text = { id = "room_info", name = "Room and Object Data", type = "category", children = {} }
     for _, id in ipairs(room_files(game_path)) do
@@ -233,11 +282,16 @@ function engine.get_resources(game_path)
                         name = object_label(obj), type = "image" }
                 end
             end
-            if #bank.children > 0 then objects.children[#objects.children + 1] = bank end
+            if #bank.children > 0 then
+                objects.children[#objects.children + 1] = bank
+                composites.children[#composites.children + 1] = { id = "comp_" .. id, type = "composite",
+                    name = string.format("Room %d — Composite", id) }
+            end
             masks.children[#masks.children + 1] = mask_bank
         end
     end
     local result = {}
+    if #composites.children > 0 then result[#result + 1] = composites end
     for _, cat in ipairs({rooms, objects, masks, text}) do
         if #cat.children > 0 then result[#result + 1] = cat end
     end
@@ -251,11 +305,14 @@ function engine.load_resource(game_path, resource_id, palette_id)
     if palette_id and palette_id ~= "pal_ega" then return { type = "text", text = "Unknown palette: " .. palette_id } end
     local kind, id, index = resource_id:match("^(%a+)_(%d+)_(%d+)$")
     if not kind then kind, id = resource_id:match("^(%a+)_(%d+)$") end
-    if not id or (kind ~= "room" and kind ~= "mask" and kind ~= "info" and kind ~= "obj" and kind ~= "objmask") then return nil end
+    if not id or (kind ~= "room" and kind ~= "mask" and kind ~= "info" and kind ~= "obj" and kind ~= "objmask" and kind ~= "comp") then return nil end
     local data, room = load_room(game_path, tonumber(id))
     if not room then return { type = "text", text = "Invalid or missing room " .. id } end
     local objects = room_objects(data, room)
     if not objects then return { type = "text", text = "Invalid room object table " .. id } end
+    if kind == "comp" then
+        return composite(data, room, objects, object_states(game_path), tonumber(id))
+    end
     if kind == "info" then
         local lines = { string.format("Room %s: %dx%d, %d bytes, %d object records", id, room.width,
             room.height, room.total_size, #objects), "Coordinates are room pixels. Image-less hotspots are included.", "" }

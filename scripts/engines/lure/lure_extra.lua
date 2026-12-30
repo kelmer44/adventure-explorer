@@ -275,6 +275,54 @@ function X.parse_hotspots(d)
     return out
 end
 
+-- Hotspot records with the fields that place them in a room.
+function X.parse_placed(d)
+    local out = {}
+    if not d then return out end
+    local p = 1
+    while p + 61 <= #d and u16(d, p) ~= 0xFFFF do
+        local function signed(o) local v = u16(d, p + o); return v >= 32768 and v - 65536 or v end
+        out[#out + 1] = { id = u16(d, p), name_id = u16(d, p + 2), room = u16(d, p + 14) % 32768,
+            suppressed = u16(d, p + 14) >= 32768, layer = d:byte(p + 16), script = d:byte(p + 17),
+            load = u16(d, p + 18), x = signed(20), y = signed(22), width = u16(d, p + 24),
+            height = u16(d, p + 26), height_copy = u16(d, p + 30), color = u16(d, p + 40), anim = u16(d, p + 42) }
+        p = p + 62
+    end
+    return out
+end
+
+-- Room records (support 0x3F05): u16 offsets up to 0xFFFF; each record holds
+-- the room number and up to four picture layers.
+function X.parse_rooms(d)
+    local out = {}
+    if not d then return out end
+    local p = 1
+    while p + 1 <= #d and u16(d, p) ~= 0xFFFF do
+        local at = u16(d, p)
+        if at ~= 0 and at + 20 <= #d then
+            local room = { number = u16(d, at + 1), layers = {} }
+            for i = 0, math.min(u16(d, at + 11), 4) - 1 do room.layers[#room.layers + 1] = u16(d, at + 13 + i * 2) end
+            out[#out + 1] = room
+        end
+        p = p + 2
+    end
+    table.sort(out, function(a, b) return a.number < b.number end)
+    return out
+end
+
+-- Door frames at game start (support 0x3F0A): 13-byte pairs of hotspots.
+function X.parse_joins(d)
+    local out = {}
+    if not d then return out end
+    local p = 1
+    while p + 12 <= #d and u16(d, p) ~= 0xFFFF do
+        out[u16(d, p)] = d:byte(p + 2)
+        out[u16(d, p + 6)] = d:byte(p + 8)
+        p = p + 13
+    end
+    return out
+end
+
 -- Animation records (support 0x3F0B, 18 bytes): record id, disk resource, flags.
 function X.parse_anims(d)
     local out = {}

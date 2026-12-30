@@ -223,6 +223,8 @@ local picture_scene = {
 
 local function scene_palette(game_path, resource_id, is_cd)
     local pics = picture_dir(game_path, is_cd)
+    local comp = resource_id:match("^comp_(.+)$")
+    if comp then return room_palette(game_path, comp:upper(), is_cd) end
     local sprite = resource_id:match("^nsp_(.+)$")
     local bg = resource_id:match("^bg_(.+)$")
     local base = (sprite or bg or ""):upper()
@@ -286,10 +288,191 @@ function engine.detect(game_path)
     return false
 end
 
+-- ── Room composites ─────────────────────────────────────────────
+-- The room as it is first entered: the objects the ROM places in it, with the
+-- starting values of the game variables (ScummVM Room::runRoomObjects).
+local SCALE = {
+    1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 400, 750, 800, 1000, 1000, 1000,
+    1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 750, 850, 1000, 1000, 1000, 1000, 1000, 800,
+    1000, 1000, 1000, 900, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 830, 1000, 750, 550, 500,
+    650, 1000, 950, 1000, 500, 750, 700, 800, 800, 1000, 1000, 1000, 1000, 1000, 1000, 245,
+    750, 800, 500, 700, 800,
+}
+local SCALE_STEP = {
+    13, 13, 25, 25, 28, 15, 22, 18, 18, 13, 15, 15, 35, 18, 40, 45,
+    25, 22, 20, 10, 10, 10, 10, 10, 40, 20, 50, 30, 25, 10, 10, 35,
+    55, 35, 10, 45, 15, 20, 13, 20, 20, 15, 25, 30, 20, 20, 30, 40,
+    40, 60, 20, 15, 5, 20, 10, 35, 40, 15, 45, 10, 34, 20, 25, 5,
+    15, 25, 10, 10, 15,
+}
+
+local function read_all(path)
+    local f = path and file_open(path)
+    if not f then return nil end
+    local data = file_read(f, 0, file_size(f))
+    file_close(f)
+    return data
+end
+
+-- NSP frames by number (the loader above keeps only a list of non-empty ones).
+local function nsp_frames(data, palette)
+    local frames, pos = {}, 193
+    if not data or #data < 192 then return frames end
+    for i = 0, 95 do
+        local w, h = data:byte(i * 2 + 1), data:byte(i * 2 + 2)
+        local pitch = w + w % 2
+        local size = (w == 1 and h == 1) and 1 or pitch * h / 2
+        if w > 0 and h > 0 and pos + size - 1 <= #data then
+            local pixels = {}
+            for j = 0, pitch * h - 1 do
+                local b = data:byte(pos + math.floor(j / 2)) or 255
+                pixels[j + 1] = j % 2 == 0 and math.floor(b / 16) or b % 16
+            end
+            frames[i] = { w = w, h = h, pitch = pitch, pixels = pixels, palette = palette }
+        end
+        pos = pos + size
+    end
+    return frames
+end
+
+local function composite(game_path, is_cd, room_base, palette_id)
+    local label = room_base:upper():gsub("^ROOM", "")
+    local number = tonumber(label:match("^%d+"))
+    local rom_base = room_rom_base(room_base)
+    local dir = room_dir(game_path, is_cd)
+    local rom = read_all(find_file(dir, rom_base .. ".rom"))
+    local nsp_name, pic = parse_rom(dir, rom_base)
+    if not number or not rom or not pic or pic == "" then return nil end
+
+    local pics = picture_dir(game_path, is_cd)
+    local pal_path = palette_id and palette_id:match("^pal_(.+)$")
+    pal_path = pal_path and find_file(pics, pal_path .. ".pal") or room_palette(game_path, room_base, is_cd)
+    local palette = (pal_path and load_palette(pal_path)) or ega_palette()
+
+    local data = read_all(find_file(pics, pic .. ".pic"))
+    if not data or #data < 5 then return { type = "text", text = "Missing .pic file: " .. pic } end
+    local width, height = u16be(data, 1), u16be(data, 3)
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0,
+        image = image_create_indexed(width, height, decompress_pic(data, 5, width * height), palette) } }
+
+    -- "Giger" (dark world) rooms use their own shared sprite bank.
+    local dark = number >= 38 and (number <= 60 or number >= 66)
+    local shared = nsp_frames(read_all(find_file(dir, (dark and "gbase" or "cbase") .. ".nsp")), palette)
+    local own_name = (nsp_name and nsp_name ~= "") and nsp_name or rom_base
+    local own = nsp_frames(read_all(find_file(dir, rom_base .. ".nsp")
+        or find_file(dir, own_name .. ".nsp")), palette)
+    local anims = read_all(find_file(dir, rom_base .. ".obt") or find_file(dir, own_name .. ".obt"))
+
+    local function scaled(w, h, bottom, threshold)
+        local below = math.max((threshold or 240) - 2 - bottom, 0)
+        local s = (SCALE[number + 1] or 1000) - math.floor((SCALE_STEP[number + 1] or 0) * below / 5)
+        return math.floor(w * s / 1000), math.floor(h * s / 1000)
+    end
+
+    local draws = {}
+    -- Screen coordinates; the room picture sits at (69, 40).
+    local function add(frame, x, y, order, name, visible, dw, dh)
+        if not frame then return end
+        local pixels, w, h = frame.pixels, frame.pitch, frame.h
+        if dw and dw > 0 and dh > 0 and (dw ~= frame.w or dh ~= h) then
+            local out = {}
+            for ty = 0, dh - 1 do
+                for tx = 0, dw - 1 do
+                    out[ty * dw + tx + 1] = pixels[math.floor(ty * h / dh) * w
+                        + math.floor(tx * frame.w / dw) + 1]
+                end
+            end
+            pixels, w, h = out, dw, dh
+        end
+        draws[#draws + 1] = { order = order, seq = #draws, name = name, visible = visible,
+            x = x - 69, y = y - 40, image = image_create_indexed(w, h, pixels, frame.palette, 15) }
+    end
+
+    if number == 61 and own[0] then
+        local f = own[0]
+        local w, h = scaled(f.w, f.h, 132 + f.h, 211)
+        add(f, 460, 132 + f.h - h, 254, "Trunk", true, w, h)
+    end
+
+    for i = 0, 29 do
+        local at = 0x2FF + i * 14
+        if at + 14 > #rom then break end
+        local kind, object = u16be(rom, at + 1), u16be(rom, at + 3)
+        local x, y = u16be(rom, at + 5), u16be(rom, at + 7)
+        local sprite = rom:byte(at + 14)
+        local name = string.format("Object %d (slot %d)", object, i)
+        if (kind == 3 or (kind == 1 and object ~= 0)) and sprite < 0x29 then
+            local f = shared[sprite]
+            if f then
+                local w, h = scaled(f.w, f.h, y + f.h)
+                if number == 15 or number == 16 then w, h = f.w, f.h end
+                if not (sprite == 7 or (sprite >= 36 and sprite <= 40)) then
+                    x = x + math.floor(f.w / 2) - math.floor(w / 2)
+                end
+                -- The gloves (sprite 14) appear only once a game variable is set.
+                add(f, x, y + f.h - h, 255, name, sprite ~= 14)
+            end
+        elseif kind == 2 and anims and number ~= 53 then
+            -- Frame number of the first step of animation <sprite>.
+            local frame = anims:byte(sprite * 161 + 1 + 7)
+            local visible = number ~= 15 and number ~= 57
+            add(frame and own[frame], x, y, 255, name, visible)
+        end
+    end
+
+    table.sort(draws, function(a, b)
+        if a.order ~= b.order then return a.order > b.order end
+        return a.seq > b.seq
+    end)
+    local shown = 0
+    for _, d in ipairs(draws) do
+        if d.visible then shown = shown + 1 end
+        layers[#layers + 1] = { name = d.name,
+            group = d.visible and "Objects (at game start)" or "Objects (hidden)",
+            visible = d.visible, x = d.x, y = d.y, image = d.image }
+    end
+    return { type = "composite", width = width, height = height, layers = layers,
+        description = string.format("Room %s - composite, %d of %d object(s) shown at game start",
+            label, shown, #draws) }
+end
+
+-- Rooms that place at least one drawable object.
+local function composite_rooms(game_path, is_cd)
+    local dir = room_dir(game_path, is_cd)
+    local rooms = {}
+    for _, name in ipairs(list_files(dir) or {}) do
+        local room = name:upper():match("^(ROOM%d+%a*)%.ROM$")
+        local rom = room and read_all(find_file(dir, room_rom_base(room) .. ".rom"))
+        if rom then
+            for i = 0, 29 do
+                local at = 0x2FF + i * 14
+                if at + 14 > #rom then break end
+                local kind = u16be(rom, at + 1)
+                if (kind >= 1 and kind <= 3) or room == "ROOM61" then
+                    rooms[#rooms + 1] = room
+                    break
+                end
+            end
+        end
+    end
+    table.sort(rooms, function(a, b) return room_sort_key(a) < room_sort_key(b) end)
+    return rooms
+end
+
 -- Resource tree
 function engine.get_resources(game_path)
     local resources = {}
     local is_cd = has_picture_dir(game_path)
+
+    local composites = {}
+    for _, room in ipairs(composite_rooms(game_path, is_cd)) do
+        composites[#composites + 1] = { id = "comp_" .. room:lower(), type = "composite",
+            name = "Room " .. room:gsub("^ROOM", "") .. " - Composite" }
+    end
+    if #composites > 0 then
+        resources[#resources + 1] = { id = "composites", type = "category", children = composites,
+            name = string.format("Room composites (%d)", #composites) }
+    end
 
     -- CD version: scan PICTURE/ for .PIC and .PAL files
     if is_cd then
@@ -584,6 +767,9 @@ function engine.load_resource(game_path, resource_id, palette_id)
     local function get_override_pal_path()
         return resolve_pal_path(palette_id)
     end
+
+    local comp_room = resource_id:match("^comp_(.+)$")
+    if comp_room then return composite(game_path, is_cd, comp_room, palette_id) end
 
     -- CD version resource: bg_BASENAME (named backgrounds in PICTURE/)
     local cd_base = resource_id:match("^bg_(.+)$")

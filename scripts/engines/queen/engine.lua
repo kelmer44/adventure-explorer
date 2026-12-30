@@ -470,6 +470,278 @@ end
 -- Detection
 -- ============================================================================
 
+-- ============================================================================
+-- Room composites (ScummVM Logic::setupRoom, Graphics::setupRoomFurniture and
+-- setupRoomObjects): the room as first entered, from QUEEN.JAS.
+-- ============================================================================
+
+local function read_named(rt, name)
+    local entry = find_entry(rt.entries, name:upper())
+    return entry and read_bank(rt, entry)
+end
+
+local jas_cache = {}
+
+local function parse_jas(rt)
+    if jas_cache[rt.path] ~= nil then return jas_cache[rt.path] or nil end
+    jas_cache[rt.path] = false
+    local d, text = read_named(rt, "QUEEN.JAS"), read_named(rt, "QUEEN2.JAS")
+    if not d or not text then return nil end
+    local pos = 21
+    local function u()
+        local v = u16be(d, pos); pos = pos + 2; return v
+    end
+    local function s()
+        local v = u(); return v >= 32768 and v - 65536 or v
+    end
+    local j = { objects = {}, room_data = {}, graphics = {}, areas = {}, furniture = {}, actors = {}, anims = {} }
+    j.rooms = u()
+    local names, objects, descriptions = u(), u(), u()
+    for i = 1, objects do
+        local o = { name = s(), x = u(), y = u() }
+        u(); u()
+        o.room = u(); u()
+        o.image = s()
+        j.objects[i] = o
+    end
+    for i = 1, j.rooms + 1 do j.room_data[i] = u() end
+    j.room_data[j.rooms + 1] = objects
+    for _ = 1, j.rooms do u() end
+    local items = u()
+    pos = pos + items * 10
+    for i = 1, u() do j.graphics[i] = { x = u(), y = u(), first = s(), last = s(), speed = u() } end
+    for r = 1, j.rooms do
+        u()
+        j.areas[r] = {}
+        for a = 1, s() do
+            u()
+            j.areas[r][a] = { x1 = s(), y1 = s(), x2 = s(), y2 = s(), bottom = u(), top = u() }
+            u()
+        end
+    end
+    pos = pos + objects * 8
+    pos = pos + u() * 6
+    pos = pos + u() * 8
+    for _, size in ipairs({ 20, 6, 6, 6, 8 }) do
+        local n = u()
+        pos = pos + math.max(n, 1) * size
+    end
+    u()
+    for i = 1, u() do j.furniture[i] = { room = s(), object = s() } end
+    local actors = u()
+    local anim_count, name_count = u(), u()
+    u()
+    for i = 1, actors do
+        local a = { room = s(), bob = s(), name = u(), slot = s(), value = s() }
+        u()
+        a.frame, a.x, a.y = u(), u(), u()
+        u()
+        a.bank, a.file = u(), u()
+        j.actors[i] = a
+    end
+    for i = 1, u() do j.anims[i] = { key = s(), frame = s(), speed = u() } end
+
+    -- QUEEN2.JAS: descriptions, object names, room names, 12 verbs, Joe's
+    -- replies, actor animations, actor names, actor banks, one per line.
+    local lines = {}
+    for line in text:gmatch("([^\n]*)\n") do lines[#lines + 1] = (line:gsub("\r", "")) end
+    local room_base = descriptions + names
+    j.room_names, j.actor_files, j.object_names = {}, {}, {}
+    for r = 1, j.rooms do j.room_names[r] = lines[room_base + r] end
+    for i = 1, names do j.object_names[i] = lines[descriptions + i] end
+    local files = room_base + j.rooms + 12 + 40 + anim_count + name_count
+    for i = 1, #lines - files do j.actor_files[i] = lines[files + i] end
+    jas_cache[rt.path] = j
+    return j
+end
+
+-- Frames of a PC sprite bank, numbered from 1 as the game does.
+local function bank_frames(data)
+    local frames, pos = {}, 3
+    if not data or #data < 2 then return frames end
+    for i = 1, u16le(data, 1) do
+        if pos + 7 > #data then break end
+        local f = { w = u16le(data, pos), h = u16le(data, pos + 2),
+            xh = u16le(data, pos + 4), yh = u16le(data, pos + 6), at = pos + 8, data = data }
+        pos = f.at + f.w * f.h
+        if pos <= #data + 1 then frames[i] = f end
+    end
+    return frames
+end
+
+-- Rooms whose picture uses all 256 colours (Display::getNumColorsForRoom).
+local FULL_COLOUR_ROOMS = {}
+for room = 114, 125 do FULL_COLOUR_ROOMS[room] = true end
+
+local function composite(rt, number, palette_id)
+    local j = parse_jas(rt)
+    local name = j and j.room_names[number]
+    if not name or name == "" then return nil end
+    local pcx = decode_pcx(read_named(rt, name .. ".PCX"))
+    if not pcx then return nil end
+    local pal = pcx.palette
+    local override = palette_id and palette_id:match("^pal_(.+)$")
+    local entry = override and find_entry(rt.entries, override)
+    pal = entry and load_pcx_palette(rt, entry) or pal
+
+    -- The panel and characters share colours 144-255 (Display::palSetPanel),
+    -- except in the rooms that use all 256 colours themselves.
+    local panel = find_entry(rt.entries, "PANEL.PCX")
+    panel = panel and load_pcx_palette(rt, panel)
+    if panel and not FULL_COLOUR_ROOMS[number] then
+        local merged = {}
+        for i = 1, 768 do merged[i] = i > 144 * 3 and panel[i] or pal[i] end
+        pal = merged
+    end
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0,
+        image = image_create_indexed(pcx.width, pcx.height, pcx.pixels, pal) } }
+    local room_bank = bank_frames(read_named(rt, name .. ".BBK"))
+    local first_object = (j.room_data[number] or 0) + 1
+    local last_object = j.room_data[number + 1] or 0
+
+    local draws = {}
+    -- frame placed with its hotspot at (x, y), optionally shrunk or mirrored.
+    local function add(frame, x, y, slot, label, group, visible, scale, flip, paste)
+        if not frame or frame.w == 0 or frame.h == 0 then return end
+        scale = scale or 100
+        local w = math.max(math.floor((frame.w * scale + 50) / 100), 1)
+        local h = math.max(math.floor((frame.h * scale + 50) / 100), 1)
+        local px = {}
+        for ty = 0, h - 1 do
+            local sy = math.min(math.floor(ty * 100 / scale), frame.h - 1)
+            for tx = 0, w - 1 do
+                local sx = math.min(math.floor(tx * 100 / scale), frame.w - 1)
+                if flip then sx = frame.w - 1 - sx end
+                px[ty * w + tx + 1] = frame.data:byte(frame.at + sy * frame.w + sx)
+            end
+        end
+        local left, top = x, y
+        if not paste then
+            local xh = flip and frame.w - frame.xh or frame.xh
+            left = x - math.floor(xh * scale / 100)
+            top = y - math.floor(frame.yh * scale / 100)
+        end
+        draws[#draws + 1] = { paste = paste and 0 or 1, y = y, slot = slot, x = left, top = top,
+            label = label, group = group, visible = visible, image = image_create_indexed(w, h, px, pal, 0) }
+    end
+
+    -- A graphic record: static frame, frame range, or animation list.
+    local function add_graphic(id, slot, label, visible)
+        local g = j.graphics[id]
+        if not g then return end
+        local frame, flip = g.first, false
+        if g.first < 0 then
+            frame = nil
+            for _, a in ipairs(j.anims) do
+                if a.key == g.first then
+                    local f = a.frame > 500 and a.frame - 500 or a.frame
+                    frame, flip = math.abs(f), f < 0
+                    break
+                end
+            end
+        end
+        add(frame and room_bank[frame], g.x, g.y, slot, label,
+            visible and "Objects (at game start)" or "Objects (hidden)", visible, 100, flip)
+    end
+
+    local function paste_down(id, label, visible)
+        local g = j.graphics[id]
+        if g then
+            add(room_bank[g.first], g.x, g.y, #draws, label,
+                visible and "Scenery (at game start)" or "Scenery (hidden)", visible, 100, false, true)
+        end
+    end
+
+    local static, animated = 20, 5
+    for _, f in ipairs(j.furniture) do
+        if f.room == number then
+            if f.object > 5000 then
+                paste_down(f.object - 5000, "Furniture " .. (f.object - 5000), true)
+            elseif f.object > 0 and j.graphics[f.object] then
+                local slot
+                if j.graphics[f.object].last == 0 then slot, static = static, static + 1
+                else slot, animated = animated, animated + 1 end
+                add_graphic(f.object, slot, "Furniture " .. f.object, true)
+            end
+        end
+    end
+
+    local person = 0
+    for i = first_object, last_object do
+        local o = j.objects[i]
+        local label = string.format("Object %d", i)
+        if o.name ~= 0 then
+            local text = j.object_names[math.abs(o.name)]
+            if text and text ~= "" then label = string.format("%s (%d)", text, i) end
+        end
+        if o.image == -3 or o.image == -4 then
+            person = person + 1
+            for _, a in ipairs(j.actors) do
+                -- Every game variable is still zero at the start.
+                if a.room == number and a.bob == person and a.value == 0 then
+                    local bank = room_bank
+                    if a.file ~= 0 and j.actor_files[a.file] then
+                        bank = bank_frames(read_named(rt, j.actor_files[a.file]))
+                    end
+                    local scale = 100
+                    for _, area in ipairs(j.areas[number] or {}) do
+                        if a.x >= area.x1 and a.x <= area.x2 and a.y >= area.y1 and a.y <= area.y2 then
+                            local dy = area.y2 - area.y1
+                            if dy ~= 0 then
+                                local step = math.floor((a.y - area.y1) * 100 / dy)
+                                scale = math.floor(step * (area.top - area.bottom) / 100) + area.bottom
+                            end
+                            if scale == 0 then scale = 100 end
+                            break
+                        end
+                    end
+                    local visible = o.name > 0
+                    add(bank[a.frame], a.x, a.y, a.bob, label,
+                        visible and "Characters (at game start)" or "Characters (hidden)", visible, scale)
+                    break
+                end
+            end
+        elseif o.image > 5000 then
+            paste_down(o.image - 5000, label, o.name > 0)
+        elseif o.image > 0 and j.graphics[o.image] then
+            local slot
+            if j.graphics[o.image].first >= 0 and j.graphics[o.image].last == 0 then slot, static = static, static + 1
+            else slot, animated = animated, animated + 1 end
+            add_graphic(o.image, slot, label, o.name > 0)
+        end
+    end
+
+    -- Paste-downs belong to the backdrop; sprites are drawn by baseline.
+    table.sort(draws, function(a, b)
+        if a.paste ~= b.paste then return a.paste < b.paste end
+        if a.paste == 1 and a.y ~= b.y then return a.y < b.y end
+        return a.slot < b.slot
+    end)
+    local shown = 0
+    for _, d in ipairs(draws) do
+        if d.visible then shown = shown + 1 end
+        layers[#layers + 1] = { name = d.label, group = d.group, visible = d.visible,
+            x = d.x, y = d.top, image = d.image }
+    end
+    return { type = "composite", width = pcx.width, height = pcx.height, layers = layers,
+        description = string.format("Room %d %s — composite, %d of %d sprite(s) shown at game start",
+            number, name, shown, #draws) }
+end
+
+local function composite_nodes(rt)
+    local j = parse_jas(rt)
+    local out = {}
+    for r = 1, j and j.rooms or 0 do
+        local name = j.room_names[r]
+        if name and name ~= "" and find_entry(rt.entries, name:upper() .. ".PCX") then
+            out[#out + 1] = { id = "comp_" .. r, type = "composite",
+                name = string.format("Room %d %s — Composite", r, name) }
+        end
+    end
+    return out
+end
+
+
 function engine.detect(game_path)
     return find_datafile(game_path) ~= nil
 end
@@ -536,6 +808,12 @@ function engine.get_resources(game_path)
             type     = "category",
             children = bg_children
         }
+    end
+
+    local composites = composite_nodes(rt)
+    if #composites > 0 then
+        resources[#resources + 1] = { id = "composites", type = "category", children = composites,
+            name = "Room Composites (" .. #composites .. ")" }
     end
 
     -- Sprite banks (BBK)
@@ -720,6 +998,11 @@ local function resolve_entry(rt, resource_id)
 end
 
 function engine.load_resource(game_path, resource_id, palette_id)
+    local room = resource_id:match("^comp_(%d+)$")
+    if room then
+        local table_of_files = parse_resource_table(game_path)
+        return table_of_files and composite(table_of_files, tonumber(room), palette_id)
+    end
     local rt = parse_resource_table(game_path)
     if not rt then return nil end
 
