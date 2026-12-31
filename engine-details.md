@@ -686,6 +686,16 @@ alongside them.
 **Characters** holds Ron and Sue standing and walking in six directions, decoded from
 their actor banks in `RESOURCE.000`. Shadows are not included.
 
+**Title** holds the opening billboard, both as the screen first shows it and as the whole
+tall picture it scrolls over.
+
+Each room (`RESOURCE.A00`–`H01`) lists its background, palette and region map, then every
+other chunk the file holds, numbered as in the file: foreground layers, animations, and
+further palettes and backgrounds. **Intro and Cutscenes** (`RESOURCE.I00`–`I18`) lists
+their pictures, layers and animations the same way. Layers and animations are often drawn
+over another picture, so parts of them are transparent. Chunks in other formats are left
+out. The chunk formats follow ScummVM's `engines/hollywood`.
+
 <a id="saga"></a>
 
 ## I Have No Mouth, and I Must Scream

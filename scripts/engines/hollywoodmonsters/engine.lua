@@ -18,41 +18,27 @@
 --
 -- Scene resource file layout (RESOURCE.Xxx):
 --   Bytes 0–159  : Offset table (40 × uint32le, byte offsets within file)
---   Bytes 160–319: Size table   (40 × uint32le, byte sizes of each block)
---   Then sequential data blocks:
---     Block 0: Background image (raw 8bpp, 1024-byte stride × 480 lines)
---     Block 1: Palette (768 bytes = 256 × 3, VGA 6-bit RGB 0–63)
---     Block 2: Extra screen data (overlay layer: raw framebuffer, or a
---              self-describing sprite/icon block list, see below)
---     Block 3: Z-order / transparency mask (RLE)
---     Block 4: Combined resource buffer - either a table of 14-byte
---              character-animation frame descriptors (verified against real
---              game data) or a generic sprite/icon block list, depending on
---              the scene (see FRAME_DESCRIPTOR_SIZE / scan_frame_descriptors
---              and the block-list format below).
---     Blocks 5+: Additional overlay layers
+--   Bytes 160–319: Size table   (40 × uint32le, byte sizes of each chunk)
+--   Then the chunks. Playable rooms (chapters A–H) start the same way (see
+--   ScummVM's PlayableScene::load):
+--     0: Background (raw 8bpp, 1024-byte stride)
+--     1: Palette (768 bytes = 256 × 3, VGA 6-bit RGB 0–63)
+--     2: Region map, RLE (walkable areas and depth)
+--     3: Palette remap tables
+--     4: Path tables and other metadata
+--     5+: Whatever that room draws, in an order of its own: foreground layers
+--         (block lists), animations (strip sprites), more palettes and
+--         backgrounds.
+--   Chapter I holds the intro, cutscenes and credits: any chunk may be any of
+--   those, so each one is recognised by its content.
 --
--- Character-animation frame descriptor (14 bytes, block 4, see
--- scan_frame_descriptors/render_frame_descriptor):
---   u32 span_rel_offset (from the end of the descriptor table to this
---       frame's own span data), u32 packed x/width, u32 packed
---       first_row/last_row, u16 span_count. Followed by every frame's span
---   data in order: per span, u32 packed x/y, u8 length, then `length` raw
---   indexed pixel bytes (one scanline run).
---
--- Sprite/icon block-list format (used for block 2 overlays, RESOURCE.000 UI
--- resources, and block 4 on scenes without frame descriptors):
---   u16 block_count; per block: u32 packed (x = low16, y = high16), u16
---   size, then `size` raw indexed pixel bytes (one horizontal scanline run
---   at column x, row y). Self-terminating and bounds-checked, so it is only
---   accepted when it fully validates against the source buffer.
---
--- Offset table groups: 6 entries per scene variant (bg, pal, extra, z, res, layers)
--- Multiple variants per file support different room states
+-- Strip sprite chunk: a table of 14-byte frame descriptors, then every frame's
+--   spans (see read_animation_frames). The frame count is not stored.
+-- Block list chunk: u16 count; per run u16 x, u16 y, u16 length, pixels.
 --
 -- Screen: 640×480 @ 8bpp with 1024-byte pitch (384 bytes padding per scanline)
 -- Palette: VGA 6-bit (values 0–63, multiply by 4 for 8-bit)
--- Z-buffer RLE: 3-byte records (fill_byte, run_length_u16le)
+-- Region map RLE: 3-byte records (fill_byte, run_length_u16le)
 -- ============================================================================
 
 local engine = {}
@@ -109,7 +95,7 @@ local FB_SIZE      = STRIDE * SCREEN_H   -- 491,520 bytes
 local TABLE_SIZE   = 160    -- 40 × uint32le = offset/size table
 local TABLE_ENTRIES = 40
 local PALETTE_SIZE = 768    -- 256 × 3 bytes
-local ENTRIES_PER_VARIANT = 6  -- bg, pal, extra, z, res, layers
+local ENTRIES_PER_VARIANT = 6  -- how far from a picture its palette is looked for
 
 -- RESOURCE.Sxx "sound bank 0" (per-chapter ambient/SFX archive, not voice
 -- speech - see ScummVM's SoundBank0Player). Sequential [off[i], off[i+1])
@@ -162,7 +148,7 @@ local CHAPTERS = {
     { letter = "F", name = "Chapter F (CD 6)",   first = 0,  last = 10 },
     { letter = "G", name = "Chapter G (CD 7)",   first = 1,  last = 10 },
     { letter = "H", name = "Chapter H (CD 8)",   first = 0,  last = 2  },
-    { letter = "I", name = "Chapter I (CD 9)",   first = 0,  last = 18 },
+    { letter = "I", name = "Intro and Cutscenes (I)",  first = 0,  last = 18 },
 }
 
 -- ── File helpers ─────────────────────────────────────────────────
@@ -367,219 +353,11 @@ local function cue_span(offsets, cue_idx, file_size_bytes)
     return start_off, end_off - start_off
 end
 
--- ── Resource block-list decoder ───────────────────────────────────
--- Self-describing sprite/UI block format (see ScummVM's drawResourceBlockList):
---   u16 block_count
---   per block: u32 packed_xy (x = low16, y = high16), u16 size, then `size`
---              raw indexed pixel bytes (one scanline run at column x, row y)
--- Strictly validated: only accepted when every block's bounds are sane and
--- fit within the source buffer, so a wrong offset simply fails to parse.
-
-local function try_decode_block_list(raw, base_offset)
-    base_offset = base_offset or 0
-    if not raw or base_offset < 0 or base_offset + 2 > #raw then return nil end
-
-    local block_count = u16le(raw, base_offset + 1)
-    if block_count == 0 or block_count > 8192 then return nil end
-
-    local cursor = base_offset + 2
-    local entries = {}
-    for _ = 1, block_count do
-        if cursor + 6 > #raw then return nil end
-        local packed = u32le(raw, cursor + 1)
-        local size   = u16le(raw, cursor + 5)
-        cursor = cursor + 6
-        if size == 0 or cursor + size - 1 > #raw then return nil end
-
-        local x = s16_from_low16(packed)
-        local y = s16_from_high16(packed)
-        if x < 0 or x > 4096 or y < 0 or y > 4096 then return nil end
-
-        entries[#entries + 1] = { x = x, y = y, size = size, data_offset = cursor }
-        cursor = cursor + size
-    end
-
-    if #entries == 0 then return nil end
-    return entries
-end
-
--- Composites decoded block-list entries onto a single indexed canvas sized
--- to their bounding box (each block is one horizontal pixel run).
-local function render_block_list_image(raw, entries, palette)
-    local max_x, max_y = 0, 0
-    for _, e in ipairs(entries) do
-        if e.x + e.size > max_x then max_x = e.x + e.size end
-        if e.y + 1 > max_y then max_y = e.y + 1 end
-    end
-    if max_x == 0 or max_y == 0 or max_x * max_y > 4000000 then return nil end
-
-    local pixels = {}
-    for i = 1, max_x * max_y do pixels[i] = 0 end
-    for _, e in ipairs(entries) do
-        local row_base = e.y * max_x
-        for col = 0, e.size - 1 do
-            local src_pos = e.data_offset + col
-            if src_pos <= #raw then
-                pixels[row_base + e.x + col + 1] = raw:byte(src_pos)
-            end
-        end
-    end
-
-    return image_create_indexed(max_x, max_y, pixels, palette), max_x, max_y
-end
-
--- Scans a byte range for the block list that decodes to the most pixel data.
--- The exact start offset of sprite/icon data isn't recorded anywhere in the
--- file (it's a hardcoded per-scene value in the original executable), so
--- every offset is a candidate; the strict bounds-checking in
--- try_decode_block_list means a wrong offset almost never validates at all,
--- and picking the largest match favors real data over incidental noise.
--- A cheap step budget caps worst-case work for pathological candidates.
-local function scan_best_block_list(raw, start_offset, end_offset, step_budget)
-    start_offset = math.max(start_offset or 0, 0)
-    end_offset = math.min(end_offset or (#raw - 2), #raw - 2)
-    step_budget = step_budget or 400000
-
-    local best_entries, best_total = nil, 0
-    local steps = 0
-    for offset = start_offset, end_offset do
-        if steps > step_budget then break end
-        if offset + 2 <= #raw then
-            local block_count = u16le(raw, offset + 1)
-            if block_count >= 2 and block_count <= 8192 then
-                steps = steps + block_count
-                local entries = try_decode_block_list(raw, offset)
-                if entries and #entries >= 2 then
-                    local total = 0
-                    for _, e in ipairs(entries) do total = total + e.size end
-                    if total > best_total then
-                        best_entries, best_total = entries, total
-                    end
-                end
-            end
-        end
-    end
-
-    return best_entries
-end
-
--- ── Character sprite frame decoder ─────────────────────────────────
--- Confirmed against real RESOURCE.Axx data (see ScummVM's drawStripSpriteFrame):
--- block 4 can open with a table of 14-byte frame descriptors:
---   u32 span_rel_offset (from the end of the descriptor table to this
---       frame's own span data)
---   u32 packed x/width (x = low16, width = high16)
---   u32 packed first_row/last_row (first_row = low16, last_row = high16)
---   u16 span_count
--- Followed immediately by every frame's span data, in descriptor order:
---   per span: u32 packed x/y, u8 length, then `length` raw indexed pixel
---   bytes (one scanline run). Verified: descriptor N's total span bytes
---   exactly equals descriptor N+1's span_rel_offset minus descriptor N's.
+-- ── Strip sprite descriptors ───────────────────────────────────────
+-- 14 bytes each: u32 offset of the frame's spans (from the end of the table),
+-- packed x/width, packed first/last row, u16 span count. Each span is
+-- {u16 x, u16 y, u8 length, pixels} (ScummVM's drawStripSpriteFrame).
 local FRAME_DESCRIPTOR_SIZE = 14
-
--- Grows a descriptor table from offset 0 while entries stay plausible
--- (sane bbox/span-count and non-decreasing span offsets); stops at the
--- first implausible entry, which yields the real descriptor count.
-local function scan_frame_descriptors(raw, max_count)
-    max_count = max_count or 2000
-    local descriptors = {}
-    local prev_rel = -1
-    while #descriptors < max_count do
-        local base = #descriptors * FRAME_DESCRIPTOR_SIZE
-        if base + FRAME_DESCRIPTOR_SIZE > #raw then break end
-
-        local rel_offset  = u32le(raw, base + 1)
-        local packed_xw   = u32le(raw, base + 5)
-        local packed_rows = u32le(raw, base + 9)
-        local span_count  = u16le(raw, base + 13)
-
-        local x = s16_from_low16(packed_xw)
-        local width = s16_from_high16(packed_xw)
-        local first_row = s16_from_low16(packed_rows)
-        local last_row = s16_from_high16(packed_rows)
-
-        local plausible = width >= 1 and width <= 1024
-            and x > -4096 and x < 4096
-            and first_row <= last_row and (last_row - first_row) < 2048
-            and span_count <= 2000
-            and rel_offset >= prev_rel and rel_offset < #raw
-
-        if not plausible then break end
-
-        descriptors[#descriptors + 1] = {
-            rel_offset = rel_offset, x = x, width = width,
-            first_row = first_row, last_row = last_row, span_count = span_count
-        }
-        prev_rel = rel_offset
-    end
-    return descriptors
-end
-
--- Renders one descriptor's span data onto a width × (last_row-first_row+1)
--- indexed canvas (that bounding box is exactly what the descriptor records).
-local function render_frame_descriptor(raw, table_end, descriptor, palette)
-    local w = descriptor.width
-    local h = descriptor.last_row - descriptor.first_row + 1
-    if w <= 0 or h <= 0 or w * h > 2000000 then return nil end
-
-    local pixels = {}
-    for i = 1, w * h do pixels[i] = 0 end
-
-    local cursor = table_end + descriptor.rel_offset + 1
-    for _ = 1, descriptor.span_count do
-        if cursor + 4 > #raw then return nil end
-        local packed = u32le(raw, cursor)
-        local length = raw:byte(cursor + 4)
-        cursor = cursor + 5
-        if not length or cursor + length - 1 > #raw then return nil end
-
-        local span_x = s16_from_low16(packed)
-        local span_y = s16_from_high16(packed)
-        local row = span_y - descriptor.first_row
-        local col0 = span_x - descriptor.x
-        if row >= 0 and row < h then
-            for k = 0, length - 1 do
-                local col = col0 + k
-                if col >= 0 and col < w then
-                    pixels[row * w + col + 1] = raw:byte(cursor + k)
-                end
-            end
-        end
-        cursor = cursor + length
-    end
-
-    return image_create_indexed(w, h, pixels, palette), w, h
-end
-
--- ── Z-buffer RLE decompressor ────────────────────────────────────
--- Format: 3-byte records (fill_value, run_length_u16le)
--- Decompresses into STRIDE × SCREEN_H = 491,520 bytes
-
-local function decompress_zbuffer_rle(data)
-    local result = {}
-    local n = 0
-    local pos = 1
-    local target = FB_SIZE
-
-    while n < target and pos + 2 <= #data do
-        local fill_val   = data:byte(pos)
-        local run_length = u16le(data, pos + 1)
-        pos = pos + 3
-        for _ = 1, run_length do
-            n = n + 1
-            result[n] = fill_val
-            if n >= target then break end
-        end
-    end
-
-    -- Pad to full size
-    while n < target do
-        n = n + 1
-        result[n] = 0
-    end
-
-    return result, n
-end
 
 -- ── Protagonist actor banks (RESOURCE.000) ───────────────────────
 -- Ron and Sue are not part of any scene: each has a bank of 14 consecutive
@@ -698,6 +476,333 @@ local function load_actor(game_path, mode, actor_key, facing_key)
              image = frames[1], frames = frames, description = description }
 end
 
+local function swatch_image(palette, description)
+    -- Render 16×16 grid of colored cells
+    local CELL, GRID = 16, 16
+    local SIZE = CELL * GRID
+
+    local rgb = {}
+    local n = 0
+    for py = 0, SIZE - 1 do
+        for px = 0, SIZE - 1 do
+            local ci = math.floor(py / CELL) * GRID + math.floor(px / CELL)
+            n = n + 1; rgb[n] = palette[ci * 3 + 1]
+            n = n + 1; rgb[n] = palette[ci * 3 + 2]
+            n = n + 1; rgb[n] = palette[ci * 3 + 3]
+        end
+    end
+
+    local img = image_create_rgb(SIZE, SIZE, rgb)
+    return {
+        type = "image",
+        image = img,
+        description = description
+    }
+end
+
+local function load_palette_image(raw, what)
+    local palette = {}
+    for i = 1, PALETTE_SIZE do palette[i] = math.min((raw:byte(i) or 0) * 4, 255) end
+    return swatch_image(palette, what .. " - palette")
+end
+
+-- ── Chunks, recognised by content ──────────────────────────────────
+
+local PICTURE_MIN = STRIDE * 200
+local NARROW_PICTURE = 640 * 400   -- the one picture stored without the 1024 stride
+local TITLE_SCENE = "I12"
+local TITLE_VIEW_Y = 0x1cc         -- where ScummVM's Scene9120 first looks at it
+local TITLE_LAYER_ROWS = 10        -- and how far below that view it draws the billboard
+
+local function scene_path(game_path, scene_id)
+    return find_file(game_path, scene_filename(scene_id:sub(1, 1), tonumber(scene_id:sub(2))))
+end
+
+-- The offset/size table, or nil for the few files that are not chunk archives.
+local function read_chunk_table(f)
+    local offsets, sizes = read_scene_tables(f)
+    if not offsets then return nil end
+    local length = file_size(f)
+    if offsets[0] ~= TABLE_SIZE * 2 then return nil end
+    for i = 0, TABLE_ENTRIES - 1 do
+        if sizes[i] > 0 and offsets[i] + sizes[i] > length then return nil end
+    end
+    return offsets, sizes
+end
+
+-- The frames of a strip sprite chunk, each a list of runs. The frame count is not
+-- stored: it is the one whose last frame ends where the chunk does.
+local function read_animation_frames(raw)
+    local descriptors, previous = {}, 0
+    while (#descriptors + 1) * FRAME_DESCRIPTOR_SIZE <= #raw do
+        local base = #descriptors * FRAME_DESCRIPTOR_SIZE
+        local start, spans = u32le(raw, base + 1), u16le(raw, base + 13)
+        if start < previous or start > #raw or spans > 30000 then break end
+        descriptors[#descriptors + 1] = { start = start, spans = spans }
+        previous = start
+    end
+
+    local function walk(count, descriptor)
+        local at, runs = count * FRAME_DESCRIPTOR_SIZE + descriptor.start + 1, {}
+        for _ = 1, descriptor.spans do
+            if at + 4 > #raw then return nil end
+            local x, y, length = u16le(raw, at), u16le(raw, at + 2), raw:byte(at + 4)
+            at = at + 5
+            if x >= STRIDE or y >= 1024 or at + length - 1 > #raw then return nil end
+            runs[#runs + 1] = { x, y, length, at }
+            at = at + length
+        end
+        return runs, at - 1
+    end
+
+    for count = #descriptors, 1, -1 do
+        local runs, ends = walk(count, descriptors[count])
+        if runs and ends == #raw then
+            local frames = {}
+            for i = 1, count do
+                frames[i] = walk(count, descriptors[i])
+                if not frames[i] then return nil end
+            end
+            return frames
+        end
+    end
+    return nil
+end
+
+-- A strip sprite chunk: 14-byte descriptors, then every frame's spans.
+local function looks_like_animation(f, offset, size)
+    if size < 2 * FRAME_DESCRIPTOR_SIZE then return false end
+    local head = file_read(f, offset, 2 * FRAME_DESCRIPTOR_SIZE)
+    local first, second = u32le(head, 1), u32le(head, 15)
+    if u16le(head, 13) + u16le(head, 27) == 0 then return false end   -- black picture rows
+    local spans = u16le(head, 13)
+    if first ~= 0 or spans > 30000 then return false end
+    -- the second descriptor's offset is the length of the first frame; a single frame has none
+    local follows = second < size and u16le(head, 27) <= 30000
+    local length = follows and second or size - FRAME_DESCRIPTOR_SIZE
+    if length < spans * 5 or length > spans * 260 then return false end
+    if follows and size % STRIDE ~= 0 then return true end
+    -- a single frame, or a size a picture could have: walk the whole chunk
+    return read_animation_frames(file_read(f, offset, size)) ~= nil
+end
+
+-- A block list: a count, then positioned runs. Only the first few are checked here.
+local function looks_like_layer(f, offset, size)
+    if size < 9 then return false end
+    local count = u16le(file_read(f, offset, 2), 1)
+    if count == 0 or count * 7 + 2 > size then return false end
+    local at = 2
+    for _ = 1, math.min(count, 6) do
+        if at + 6 > size then return false end
+        local head = file_read(f, offset + at, 6)
+        local x, y, length = u16le(head, 1), u16le(head, 3), u16le(head, 5)
+        if x >= STRIDE or y >= 1024 or length == 0 or length > STRIDE then return false end
+        at = at + 6 + length
+    end
+    return at <= size
+end
+
+local function chunk_kind(f, offset, size)
+    if size == 0 then return nil end
+    if size == PALETTE_SIZE then return "palette" end
+    if looks_like_animation(f, offset, size) then return "animation" end
+    if looks_like_layer(f, offset, size) then return "layer" end
+    if size == NARROW_PICTURE or (size >= PICTURE_MIN and size % STRIDE == 0) then return "picture" end
+    return nil
+end
+
+local function grey_palette()
+    local palette = {}
+    for i = 0, 255 do
+        palette[i * 3 + 1], palette[i * 3 + 2], palette[i * 3 + 3] = i, i, i
+    end
+    return palette
+end
+
+-- The colours a chunk is shown with: the last palette stored before it, else the first one.
+local function palette_for_chunk(f, offsets, sizes, chunk)
+    local found
+    for i = 0, TABLE_ENTRIES - 1 do
+        if sizes[i] == PALETTE_SIZE then
+            if i < chunk or not found then found = i end
+            if i >= chunk then break end
+        end
+    end
+    return found and read_palette_from_entry(f, offsets, sizes, found) or grey_palette()
+end
+
+-- Every run of a block list as {x, y, length, position of its pixels}, or nil.
+local function read_layer_runs(raw)
+    local runs, at = {}, 3
+    for _ = 1, u16le(raw, 1) do
+        if at + 5 > #raw then return nil end
+        local x, y, length = u16le(raw, at), u16le(raw, at + 2), u16le(raw, at + 4)
+        at = at + 6
+        if x >= STRIDE or y >= 1024 or at + length - 1 > #raw then return nil end
+        runs[#runs + 1] = { x, y, length, at }
+        at = at + length
+    end
+    return runs
+end
+
+-- Draws each list of runs on a canvas shared by all of them, so frames stay aligned.
+local function render_runs(raw, lists, palette)
+    local left, top, right, bottom = STRIDE, 1024, 0, 0
+    for _, runs in ipairs(lists) do
+        for _, run in ipairs(runs) do
+            left, top = math.min(left, run[1]), math.min(top, run[2])
+            right, bottom = math.max(right, run[1] + run[3]), math.max(bottom, run[2] + 1)
+        end
+    end
+    local width, height = right - left, bottom - top
+    if width <= 0 or height <= 0 then return nil end
+
+    -- The game draws every byte of a run, black included, so only what no run covers is
+    -- transparent: mark that with an index the chunk does not use.
+    local used = {}
+    for _, runs in ipairs(lists) do
+        for _, run in ipairs(runs) do
+            for k = 0, run[3] - 1 do used[raw:byte(run[4] + k)] = true end
+        end
+    end
+    local clear = 0
+    while clear < 255 and used[clear] do clear = clear + 1 end
+
+    local images = {}
+    for n, runs in ipairs(lists) do
+        local pixels = {}
+        for i = 1, width * height do pixels[i] = clear end
+        for _, run in ipairs(runs) do
+            local row = (run[2] - top) * width + run[1] - left
+            for k = 0, run[3] - 1 do pixels[row + k + 1] = raw:byte(run[4] + k) end
+        end
+        images[n] = image_create_indexed(width, height, pixels, palette, clear)
+    end
+    return images, width, height, left, top
+end
+
+function load_chunk(game_path, scene_id, chunk)
+    local path = scene_path(game_path, scene_id)
+    local f = path and file_open(path)
+    if not f then return nil end
+    local offsets, sizes = read_chunk_table(f)
+    local kind = offsets and chunk < TABLE_ENTRIES and chunk_kind(f, offsets[chunk], sizes[chunk])
+    if not kind then file_close(f) return nil end
+    local raw = file_read(f, offsets[chunk], sizes[chunk])
+    local palette = palette_for_chunk(f, offsets, sizes, chunk)
+    file_close(f)
+
+    local what = string.format("Scene %s chunk %d", scene_id, chunk)
+    if kind == "palette" then
+        return load_palette_image(raw, what)
+    end
+
+    if kind == "picture" then
+        local pixels, height, width
+        if #raw == NARROW_PICTURE then
+            pixels, height, width = { raw:byte(1, 0) }, 400, 640
+            for i = 1, #raw do pixels[i] = raw:byte(i) end
+        else
+            pixels, height, width = decode_framebuffer_blob(raw)
+        end
+        return { type = "image", image = image_create_indexed(width, height, pixels, palette),
+                 description = string.format("%s - %dx%d picture", what, width, height) }
+    end
+
+    local lists
+    if kind == "layer" then
+        local runs = read_layer_runs(raw)
+        lists = runs and { runs }
+    else
+        lists = read_animation_frames(raw)
+    end
+    local images, width, height, left, top
+    if lists then images, width, height, left, top = render_runs(raw, lists, palette) end
+    if not images then
+        return { type = "text", text = what .. " - could not be decoded" }
+    end
+    local description = string.format("%s - %dx%d %s at %d,%d", what, width, height, kind, left, top)
+    if #images == 1 then
+        return { type = "image", image = images[1], description = description }
+    end
+    return { type = "animation", animation = animation_create(images, 100), image = images[1],
+             frames = images, description = description .. string.format(", %d frames", #images) }
+end
+
+function load_region_map(game_path, scene_id)
+    local path = scene_path(game_path, scene_id)
+    local f = path and file_open(path)
+    if not f then return nil end
+    local offsets, sizes = read_chunk_table(f)
+    if not offsets or sizes[2] == 0 then file_close(f) return nil end
+    local raw = file_read(f, offsets[2], sizes[2])
+    local height = math.floor(sizes[0] / STRIDE)
+    file_close(f)
+
+    local bytes, n = {}, 0
+    for at = 1, #raw - 2, 3 do
+        local value = raw:byte(at)
+        for _ = 1, math.min(u16le(raw, at + 1), STRIDE * height - n) do
+            n = n + 1
+            bytes[n] = string.char(value)
+        end
+    end
+    while n < STRIDE * height do
+        n = n + 1
+        bytes[n] = "\0"
+    end
+    local pixels, rows, width = decode_framebuffer_blob(table.concat(bytes, "", 1, STRIDE * height))
+    local shades = {}
+    for i = 0, 255 do
+        local v = (i * 37) % 256
+        shades[i * 3 + 1], shades[i * 3 + 2], shades[i * 3 + 3] = v, v, v
+    end
+    return { type = "image", image = image_create_indexed(width, rows, pixels, shades),
+             description = string.format("Scene %s region map - %dx%d, one shade per region", scene_id, width, rows) }
+end
+
+-- ── Title screen ─────────────────────────────────────────────────
+-- The billboard of the opening: a tall picture, with the lettering and monsters
+-- added as block lists (chunks 2-7) when the spotlights come on.
+
+function load_title(game_path, view_only)
+    local path = scene_path(game_path, TITLE_SCENE)
+    local f = path and file_open(path)
+    if not f then return nil end
+    local offsets, sizes = read_chunk_table(f)
+    if not offsets then file_close(f) return nil end
+    local base = file_read(f, offsets[0], sizes[0])
+    local palette = read_palette_from_entry(f, offsets, sizes, 1)
+    local height = math.floor(#base / STRIDE)
+
+    local pixels = {}
+    for y = 0, height - 1 do
+        for x = 0, SCREEN_W - 1 do
+            pixels[y * SCREEN_W + x + 1] = base:byte(y * STRIDE + x + 1)
+        end
+    end
+    for chunk = 2, 7 do
+        local raw = file_read(f, offsets[chunk], sizes[chunk])
+        for _, run in ipairs(read_layer_runs(raw) or {}) do
+            local y = run[2] + TITLE_VIEW_Y + TITLE_LAYER_ROWS
+            for k = 0, run[3] - 1 do
+                if run[1] + k < SCREEN_W and y < height then
+                    pixels[y * SCREEN_W + run[1] + k + 1] = raw:byte(run[4] + k)
+                end
+            end
+        end
+    end
+    file_close(f)
+
+    if view_only then
+        local view = {}
+        for i = 1, SCREEN_W * SCREEN_H do view[i] = pixels[TITLE_VIEW_Y * SCREEN_W + i] or 0 end
+        pixels, height = view, SCREEN_H
+    end
+    return { type = "image", image = image_create_indexed(SCREEN_W, height, pixels, palette),
+             description = string.format("Title %s - %dx%d", view_only and "screen" or "picture, whole", SCREEN_W, height) }
+end
+
 -- ── Detection ────────────────────────────────────────────────────
 
 function engine.detect(game_path)
@@ -732,49 +837,34 @@ function engine.get_resources(game_path)
             if fpath then
                 has_scenes = true
                 local scene_id = string.format("%s%02d", chapter.letter, scene_num)
-                local scene_children = {
-                    { id = "bg_"   .. scene_id, name = "Background", type = "image"   },
-                    { id = "pal_"  .. scene_id, name = "Palette",    type = "palette" },
-                    { id = "zbuf_" .. scene_id, name = "Z-Buffer",   type = "image"   },
-                }
-
-                -- Check for variant backgrounds, overlay data, and sprite data
+                local scene_children = {}
                 local vf = file_open(fpath)
                 if vf then
-                    local vo, vs = read_scene_tables(vf)
-                    file_close(vf)
-                    if vo and vs then
-                        for var = 1, 6 do
-                            local base = var * ENTRIES_PER_VARIANT
-                            if base < TABLE_ENTRIES and vo[base] > 0 and vs[base] >= STRIDE
-                               and vs[base] % STRIDE == 0 then
-                                scene_children[#scene_children + 1] = {
-                                    id   = "varbg_" .. scene_id .. "_" .. var,
-                                    name = string.format("Variant %d", var),
-                                    type = "image"
-                                }
+                    local vo, vs = read_chunk_table(vf)
+                    if vo then
+                        local room = chapter.letter ~= "I"
+                        local function add(id, name, kind)
+                            scene_children[#scene_children + 1] = { id = id, name = name, type = kind }
+                        end
+                        local first = 0
+                        if room then
+                            add("bg_" .. scene_id, "Background", "image")
+                            add("pal_" .. scene_id, "Palette", "palette")
+                            if vs[2] > 0 then add("regions_" .. scene_id, "Region Map", "image") end
+                            first = 5
+                        end
+                        local names = { picture = "Picture", animation = "Animation",
+                                        layer = "Layer", palette = "Palette" }
+                        for chunk = first, TABLE_ENTRIES - 1 do
+                            local kind = chunk_kind(vf, vo[chunk], vs[chunk])
+                            if kind and not (kind == "palette" and not room) then
+                                add(string.format("chunk_%s_%d", scene_id, chunk),
+                                    string.format("%s %d", names[kind], chunk),
+                                    kind == "palette" and "palette" or kind == "animation" and "animation" or "image")
                             end
                         end
-
-                        -- Block 2: extra screen data (overlay layer / RLE masks)
-                        if vo[2] and vo[2] > 0 and vs[2] and vs[2] > 0 then
-                            scene_children[#scene_children + 1] = {
-                                id   = "overlay_" .. scene_id,
-                                name = "Overlay",
-                                type = "image"
-                            }
-                        end
-
-                        -- Block 4: combined resource buffer - metadata plus
-                        -- (on many scenes) trailing sprite/icon data
-                        if vo[4] and vo[4] > 0 and vs[4] and vs[4] > 8 then
-                            scene_children[#scene_children + 1] = {
-                                id   = "sprites_" .. scene_id,
-                                name = "Sprites",
-                                type = "image"
-                            }
-                        end
                     end
+                    file_close(vf)
                 end
 
                 chapter_node.children[#chapter_node.children + 1] = {
@@ -785,6 +875,13 @@ function engine.get_resources(game_path)
                 }
             end
         end
+
+        -- files that are not chunk archives have nothing to list
+        local listed = {}
+        for _, node in ipairs(chapter_node.children) do
+            if #node.children > 0 then listed[#listed + 1] = node end
+        end
+        chapter_node.children = listed
 
         if has_scenes then
             resources[#resources + 1] = chapter_node
@@ -1003,6 +1100,13 @@ function engine.get_resources(game_path)
         table.insert(resources, 1, characters)
     end
 
+    if scene_path(game_path, TITLE_SCENE) then
+        table.insert(resources, 1, { id = "title", name = "Title", type = "category", children = {
+            { id = "title_screen", name = "Title Screen", type = "image" },
+            { id = "title_picture", name = "Whole Title Picture", type = "image" },
+        } })
+    end
+
     return resources
 end
 
@@ -1025,25 +1129,17 @@ function engine.load_resource(game_path, resource_id, palette_id)
         return load_palette_swatch(game_path, resource_id:sub(5))
     end
 
-    -- Z-buffer: zbuf_A01, etc.
-    if resource_id:match("^zbuf_%u%d%d$") then
-        return load_zbuffer(game_path, resource_id:sub(6))
+    if resource_id:match("^regions_%u%d%d$") then
+        return load_region_map(game_path, resource_id:sub(9))
     end
 
-    -- Variant background: varbg_A01_2
-    local var_scene, var_idx = resource_id:match("^varbg_(%u%d%d)_(%d+)$")
-    if var_scene and var_idx then
-        return load_variant_background(game_path, var_scene, tonumber(var_idx))
+    local chunk_scene, chunk = resource_id:match("^chunk_(%u%d%d)_(%d+)$")
+    if chunk_scene then
+        return load_chunk(game_path, chunk_scene, tonumber(chunk))
     end
 
-    -- Overlay layer (block 2): overlay_A01
-    if resource_id:match("^overlay_%u%d%d$") then
-        return load_scene_overlay(game_path, resource_id:sub(9))
-    end
-
-    -- Sprite/icon block list (block 4 trailing data): sprites_A01
-    if resource_id:match("^sprites_%u%d%d$") then
-        return load_scene_sprites(game_path, resource_id:sub(9))
+    if resource_id == "title_screen" or resource_id == "title_picture" then
+        return load_title(game_path, resource_id == "title_screen")
     end
 
     -- Sound bank clip: soundbank_1_42
@@ -1145,100 +1241,6 @@ function load_background(game_path, scene_id, palette_id)
     }
 end
 
--- ── Variant background loader ─────────────────────────────────────
--- Loads a scene variant using the offset table to seek within the file
-
-function load_variant_background(game_path, scene_id, variant_idx)
-    local letter = scene_id:sub(1, 1)
-    local num    = tonumber(scene_id:sub(2))
-    local fname  = scene_filename(letter, num)
-    local fpath  = find_file(game_path, fname)
-    if not fpath then return nil end
-
-    local f = file_open(fpath)
-    if not f then return nil end
-
-    local offsets, sizes = read_scene_tables(f)
-    if not offsets or not sizes then
-        file_close(f)
-        return nil
-    end
-
-    -- Variant's sections start at index (variant_idx * ENTRIES_PER_VARIANT)
-    local base = variant_idx * ENTRIES_PER_VARIANT
-    if base >= TABLE_ENTRIES then file_close(f); return nil end
-
-    local bg_offset = offsets[base]
-    local bg_size   = sizes[base]
-    if bg_offset == 0 or bg_size == 0 then file_close(f); return nil end
-
-    -- Only raw framebuffers (size divisible by STRIDE) can be rendered
-    if bg_size % STRIDE ~= 0 then
-        file_close(f)
-        return { type = "text", text = string.format(
-            "Variant %d: compressed overlay (%d bytes, not raw framebuffer)",
-            variant_idx, bg_size) }
-    end
-
-    local raw = file_read(f, bg_offset, bg_size)
-
-    -- Palette: search variant's entries, fall back to base scene palette
-    local palette
-    local pal_idx = find_palette_in_entries(offsets, sizes, base)
-    if pal_idx then
-        palette = read_palette_from_entry(f, offsets, sizes, pal_idx)
-    end
-    if not palette then
-        palette = read_palette_from_scene(f, offsets, sizes)
-    end
-
-    file_close(f)
-
-    if not raw or not palette then return nil end
-
-    local actual_h = math.floor(bg_size / STRIDE)
-
-    -- Auto-crop horizontal padding (same as main background)
-    local min_col = STRIDE - 1
-    local max_col = 0
-    for row = 0, actual_h - 1 do
-        local row_start = row * STRIDE
-        for col = 0, STRIDE - 1 do
-            local pos = row_start + col + 1
-            if pos <= #raw and raw:byte(pos) ~= 0 then
-                if col < min_col then min_col = col end
-                if col > max_col then max_col = col end
-            end
-        end
-    end
-    if max_col < min_col then
-        min_col = 0
-        max_col = SCREEN_W - 1
-    end
-
-    local img_w = max_col - min_col + 1
-    local pixels = {}
-    local n = 0
-    for row = 0, actual_h - 1 do
-        local row_start = row * STRIDE
-        for col = min_col, max_col do
-            n = n + 1
-            local pos = row_start + col + 1
-            pixels[n] = (pos <= #raw) and raw:byte(pos) or 0
-        end
-    end
-
-    local img = image_create_indexed(img_w, actual_h, pixels, palette)
-    return {
-        type = "image",
-        image = img,
-        description = string.format(
-            "Scene %s variant %d - %dx%d, 256 colors",
-            scene_id, variant_idx, img_w, actual_h
-        )
-    }
-end
-
 -- ── Palette swatch ────────────────────────────────────────────────
 
 function load_palette_swatch(game_path, scene_id)
@@ -1257,116 +1259,7 @@ function load_palette_swatch(game_path, scene_id)
 
     if not palette then return nil end
 
-    -- Render 16×16 grid of colored cells
-    local CELL, GRID = 16, 16
-    local SIZE = CELL * GRID
-
-    local rgb = {}
-    local n = 0
-    for py = 0, SIZE - 1 do
-        for px = 0, SIZE - 1 do
-            local ci = math.floor(py / CELL) * GRID + math.floor(px / CELL)
-            n = n + 1; rgb[n] = palette[ci * 3 + 1]
-            n = n + 1; rgb[n] = palette[ci * 3 + 2]
-            n = n + 1; rgb[n] = palette[ci * 3 + 3]
-        end
-    end
-
-    local img = image_create_rgb(SIZE, SIZE, rgb)
-    return {
-        type = "image",
-        image = img,
-        description = string.format("Scene %s palette - 256 colors (VGA 6-bit ×4)", scene_id)
-    }
-end
-
--- ── Z-buffer viewer ───────────────────────────────────────────────
--- Renders the RLE-compressed z-buffer/priority map as a grayscale image
-
-function load_zbuffer(game_path, scene_id)
-    local letter = scene_id:sub(1, 1)
-    local num    = tonumber(scene_id:sub(2))
-    local fname  = scene_filename(letter, num)
-    local fpath  = find_file(game_path, fname)
-    if not fpath then return nil end
-
-    local f = file_open(fpath)
-    if not f then return nil end
-
-    local offsets, sizes = read_scene_tables(f)
-    if not offsets or not sizes then file_close(f); return nil end
-
-    -- Z-buffer is block 3; use offset from the table
-    local zbuf_offset = offsets[3]
-    local zbuf_size   = sizes[3]
-    if zbuf_offset == 0 or zbuf_size == 0 then file_close(f); return nil end
-
-    local zbuf_raw = file_read(f, zbuf_offset, zbuf_size)
-    file_close(f)
-
-    if not zbuf_raw or #zbuf_raw < 3 then return nil end
-
-    -- Decompress RLE into the full STRIDE*SCREEN_H buffer
-    local zbuf_pixels = decompress_zbuffer_rle(zbuf_raw)
-
-    -- Determine actual background dimensions from block 0
-    local bg_size = sizes[0]
-    local actual_h = SCREEN_H
-    if bg_size > 0 then
-        actual_h = math.floor(bg_size / STRIDE)
-    end
-    if actual_h == 0 then actual_h = SCREEN_H end
-
-    -- Scan for used column range in z-buffer
-    local min_col = STRIDE - 1
-    local max_col = 0
-    for row = 0, actual_h - 1 do
-        local row_start = row * STRIDE
-        for col = 0, STRIDE - 1 do
-            local idx = row_start + col + 1
-            local val = zbuf_pixels[idx] or 0
-            if val ~= 0 then
-                if col < min_col then min_col = col end
-                if col > max_col then max_col = col end
-            end
-        end
-    end
-    if max_col < min_col then
-        min_col = 0
-        max_col = SCREEN_W - 1
-    end
-
-    local img_w = max_col - min_col + 1
-    local pixels = {}
-    local n = 0
-    for row = 0, actual_h - 1 do
-        local row_start = row * STRIDE
-        for col = min_col, max_col do
-            n = n + 1
-            local idx = row_start + col + 1
-            local val = zbuf_pixels[idx] or 0
-            -- Scale z-values to visible grayscale range
-            pixels[n] = math.min(val * 16, 255)
-        end
-    end
-
-    -- Create a grayscale palette
-    local gray_palette = {}
-    for i = 0, 255 do
-        gray_palette[i * 3 + 1] = i
-        gray_palette[i * 3 + 2] = i
-        gray_palette[i * 3 + 3] = i
-    end
-
-    local img = image_create_indexed(img_w, actual_h, pixels, gray_palette)
-    return {
-        type = "image",
-        image = img,
-        description = string.format(
-            "Scene %s z-buffer - %dx%d, RLE compressed (%d bytes)",
-            scene_id, img_w, actual_h, zbuf_size
-        )
-    }
+    return swatch_image(palette, string.format("Scene %s palette - 256 colors (VGA 6-bit ×4)", scene_id))
 end
 
 -- ── Sound bank support (RESOURCE.Sxx) ──────────────────────────────
@@ -1499,144 +1392,6 @@ function load_speech004_clip(game_path, variant, cue_idx)
             cue_idx, #pcm_data, duration_ms, SPEECH_ES_SAMPLE_RATE
         )
     }
-end
-
--- ── Scene overlay loader (block 2) ─────────────────────────────────
--- Extra screen data: either a raw framebuffer overlay layer, or a
--- self-describing sprite/icon block list.
-
-function load_scene_overlay(game_path, scene_id)
-    local letter = scene_id:sub(1, 1)
-    local num    = tonumber(scene_id:sub(2))
-    local fname  = scene_filename(letter, num)
-    local fpath  = find_file(game_path, fname)
-    if not fpath then return nil end
-
-    local f = file_open(fpath)
-    if not f then return nil end
-
-    local offsets, sizes = read_scene_tables(f)
-    if not offsets or not sizes or not offsets[2] or offsets[2] == 0 or not sizes[2] or sizes[2] == 0 then
-        file_close(f)
-        return nil
-    end
-
-    local raw = file_read(f, offsets[2], sizes[2])
-    local palette = read_palette_from_scene(f, offsets, sizes)
-    file_close(f)
-
-    if not raw or not palette then return nil end
-
-    if #raw % STRIDE == 0 and #raw >= STRIDE then
-        local pixels, h, w = decode_framebuffer_blob(raw)
-        if pixels then
-            local img = image_create_indexed(w, h, pixels, palette)
-            return {
-                type = "image",
-                image = img,
-                description = string.format(
-                    "Scene %s overlay - %dx%d raw framebuffer (%d bytes)",
-                    scene_id, w, h, #raw
-                )
-            }
-        end
-    end
-
-    local entries = scan_best_block_list(raw, 0, #raw - 2)
-    if entries then
-        local img, w, h = render_block_list_image(raw, entries, palette)
-        if img then
-            return {
-                type = "image",
-                image = img,
-                description = string.format(
-                    "Scene %s overlay - %d blocks composited into %dx%d (%d bytes)",
-                    scene_id, #entries, w, h, #raw
-                )
-            }
-        end
-    end
-
-    return { type = "text", text = string.format(
-        "Scene %s overlay - unrecognized format (%d bytes)", scene_id, #raw) }
-end
-
--- ── Scene sprite loader (block 4) ──────────────────────────────────
--- Tries the confirmed character-animation frame-descriptor table first
--- (see scan_frame_descriptors); falls back to the generic block-list format
--- for scenes that store something else in block 4 (e.g. hotspot/icon data).
-
-function load_scene_sprites(game_path, scene_id)
-    local letter = scene_id:sub(1, 1)
-    local num    = tonumber(scene_id:sub(2))
-    local fname  = scene_filename(letter, num)
-    local fpath  = find_file(game_path, fname)
-    if not fpath then return nil end
-
-    local f = file_open(fpath)
-    if not f then return nil end
-
-    local offsets, sizes = read_scene_tables(f)
-    if not offsets or not sizes or not offsets[4] or offsets[4] == 0
-       or not sizes[4] or sizes[4] < 8 then
-        file_close(f)
-        return nil
-    end
-
-    local raw = file_read(f, offsets[4], sizes[4])
-    local palette = read_palette_from_scene(f, offsets, sizes)
-    file_close(f)
-
-    if not raw or not palette then return nil end
-
-    local descriptors = scan_frame_descriptors(raw)
-    if #descriptors > 0 then
-        local table_end = #descriptors * FRAME_DESCRIPTOR_SIZE
-        local frames = {}
-        for _, d in ipairs(descriptors) do
-            local img = render_frame_descriptor(raw, table_end, d, palette)
-            if img then frames[#frames + 1] = img end
-        end
-        if #frames == 1 then
-            return {
-                type = "image",
-                image = frames[1],
-                description = string.format("Scene %s sprite frame", scene_id)
-            }
-        elseif #frames > 1 then
-            local anim = animation_create(frames, 150)
-            return {
-                type = "animation",
-                animation = anim,
-                image = frames[1],
-                frames = frames,
-                description = string.format(
-                    "Scene %s sprites - %d animation frames (of %d descriptors)",
-                    scene_id, #frames, #descriptors
-                )
-            }
-        end
-    end
-
-    -- Fallback: generic self-describing block list (hotspot/icon data)
-    local entries = scan_best_block_list(raw, 0, #raw - 2)
-    if entries then
-        local img, w, h = render_block_list_image(raw, entries, palette)
-        if img then
-            return {
-                type = "image",
-                image = img,
-                description = string.format(
-                    "Scene %s sprites - %d blocks composited into %dx%d",
-                    scene_id, #entries, w, h
-                )
-            }
-        end
-    end
-
-    return { type = "text", text = string.format(
-        "Scene %s sprites - unrecognized format (%d bytes total)",
-        scene_id, #raw) }
 end
 
 -- ── RESOURCE.000 shared UI resources ───────────────────────────────
