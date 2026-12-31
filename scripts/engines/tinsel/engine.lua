@@ -38,7 +38,7 @@ local engine = {}
 engine.name        = "Discworld"
 engine.id          = "tinsel"
 engine.description = "Discworld 1 & 2 (1995/1996, Perfect Entertainment)"
-engine.version     = "3.1"
+engine.version     = "3.2"
 
 -- ============================================================================
 -- Binary helpers (positions are 1 based, matching Lua string indexing)
@@ -542,15 +542,36 @@ end
 -- is stored as plain 8bpp, while 0x01/0x41 and friends are RLE sprites. Those
 -- type bytes live in the scene object table, not in the IMAGE record, so for a
 -- c16 == 0 image the two have to be told apart indirectly: only a playfield
--- sized image is a background, and its pixel data has to actually be there.
--- The second rule is what separates the large RLE cutscene frames (BONEDIE,
--- COMPUTER, FILMSET, GIMLETS) from the real backgrounds.
-local function is_background(fmt, img, file_size)
+-- sized image can be a background, and width * height bytes of pixel data have
+-- to be there for it alone. An RLE cutscene frame is shorter than that, so the
+-- pixels of another image (or the end of the file) come too soon.
+local function has_raw_pixels(game_path, fmt, img, file_name)
+    local index, off = handle_parts(img.hImgBits, fmt.shift)
+    local f = open_data(game_path, file_name)
+    if not f then return false end
+
+    local stop = off + img.width * img.height
+    local fits = stop <= f.size
+    if fits then
+        for _, other in ipairs(read_image_records(f)) do
+            local other_index, other_off = handle_parts(other.hImgBits, fmt.shift)
+            if other_index == index and other_off > off and other_off < stop then
+                fits = false
+                break
+            end
+        end
+    end
+
+    close_data(f)
+    return fits
+end
+
+-- file_name is the data file that holds the pixels.
+local function is_background(game_path, fmt, img, file_name)
     if fmt == DW2 then
         if img.c16 ~= 0 then return false end
         if img.width < DW2_BG_MIN_W or img.height < DW2_BG_MIN_H then return false end
-        local _, bits_off = handle_parts(img.hImgBits, DW2.shift)
-        return bits_off + img.width * img.height <= file_size
+        return has_raw_pixels(game_path, fmt, img, file_name)
     end
     local _, bits_off = handle_parts(img.hImgBits, DW1.shift)
     return bits_off == DW1_BG_BITS_OFFSET
@@ -567,7 +588,8 @@ local function decode_pixels(game_path, handles, fmt, file_name, record)
 
     -- The pixels are described by their own handle, which normally points at
     -- the file the record was read from.
-    local bits_file = open_data(game_path, (owner and owner.name) or file_name)
+    local bits_name = (owner and owner.name) or file_name
+    local bits_file = open_data(game_path, bits_name)
     if not bits_file then return nil end
 
     local w, h = record.width, record.height
@@ -575,7 +597,7 @@ local function decode_pixels(game_path, handles, fmt, file_name, record)
     if fmt == DW2 then
         if record.c16 ~= 0 then
             pixels = decode_dw2_packed(bits_file, bits_off, w, h, record.c16)
-        elseif is_background(DW2, record, bits_file.size) then
+        elseif is_background(game_path, DW2, record, bits_name) then
             pixels = decode_dw2_raw(bits_file, bits_off, w, h)
         else
             pixels = decode_dw2_rle(bits_file, bits_off, w, h)
@@ -832,26 +854,10 @@ function engine.get_resources(game_path)
 
     local backgrounds, sprite_groups, sprite_total = {}, {}, 0
 
-    -- Classification needs the size of the file the pixels actually live in,
-    -- which is not always the file the record was found in. Sizes are cached
-    -- so a shared shape does not reopen its data file once per reference.
-    local sizes = {}
-    local function data_size(name, known)
-        if known then return known end
-        local cached = sizes[name]
-        if cached then return cached end
-        local f = open_data(game_path, name)
-        local n = f and f.size or 0
-        close_data(f)
-        sizes[name] = n
-        return n
-    end
-
     for _, entry in ipairs(files) do
         local f = open_data(game_path, entry.name)
         if f then
             local images = read_image_records(f)
-            local entry_size = f.size
 
             local ctx = animation_reader(game_path, handles, fmt)
             local animations = read_animations(ctx, f, fmt)
@@ -874,10 +880,8 @@ function engine.get_resources(game_path)
                     local bits_index = math.floor(img.hImgBits / (2 ^ fmt.shift))
                     local owner = handles[bits_index]
                     local owner_name = (owner and owner.name) or entry.name
-                    local owner_size = data_size(owner_name,
-                        owner_name == entry.name and entry_size or nil)
 
-                    if is_background(fmt, img, owner_size) then
+                    if is_background(game_path, fmt, img, owner_name) then
                         backgrounds[#backgrounds + 1] = {
                             id   = image_id(entry.name, img),
                             name = string.format("%s - %dx%d",
