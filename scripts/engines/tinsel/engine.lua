@@ -273,6 +273,30 @@ local function read_palette(data, pos)
     return rgb
 end
 
+-- The palette of the first playfield sized image in a Discworld 2 scene.
+local function scene_palette(game_path, handles, file_name)
+    local f = open_data(game_path, file_name)
+    if not f then return nil end
+
+    local rgb
+    for _, img in ipairs(read_image_records(f)) do
+        if img.c16 == 0 and img.width >= DW2_BG_MIN_W and img.height >= DW2_BG_MIN_H then
+            local index, offset = handle_parts(img.hImgPal, DW2.shift)
+            local owner = handles[index]
+            local pf = owner and offset > 0 and open_data(game_path, owner.name)
+            if pf then
+                local data = read_at(pf, offset, 1028)
+                rgb = data and read_palette(data, 1)
+                close_data(pf)
+            end
+            if rgb then break end
+        end
+    end
+
+    close_data(f)
+    return rgb
+end
+
 -- The palette is reached through its own SCNHANDLE, so it can live in a
 -- different data file than the image. A null handle is common in Discworld 2
 -- and there the PALETTE chunk of the image's own file is used instead.
@@ -302,6 +326,14 @@ local function resolve_palette(game_path, handles, fmt, file_name, record)
             end
             close_data(f)
         end
+    end
+
+    -- Discworld 2 actors and inventory objects are drawn with the palette of
+    -- the scene they appear in, and their own handle points at no palette. The
+    -- scenes share the actor colours (224 to 255), so any room will do.
+    if not rgb and fmt == DW2 then
+        rgb = scene_palette(game_path, handles, file_name)
+            or scene_palette(game_path, handles, "room.scn")
     end
 
     return rgb
@@ -607,17 +639,20 @@ local function decode_pixels(game_path, handles, fmt, file_name, record)
     end
 
     local rgb = resolve_palette(game_path, handles, fmt, file_name, record)
+    local background = fmt ~= DW2 or is_background(game_path, fmt, record, bits_name)
     close_data(bits_file)
 
     if not pixels then return nil end
 
-    return pixels, rgb and palette_table(rgb) or grayscale_table()
+    return pixels, rgb and palette_table(rgb) or grayscale_table(), background
 end
 
 local function decode_image(game_path, handles, fmt, file_name, record)
-    local pixels, palette = decode_pixels(game_path, handles, fmt, file_name, record)
+    local pixels, palette, background = decode_pixels(game_path, handles, fmt, file_name, record)
     if not pixels then return nil end
-    return image_create_indexed(record.width, record.height, pixels, palette)
+    -- Colour 0 is see-through in Discworld 2 sprites, as in their animations.
+    return image_create_indexed(record.width, record.height, pixels, palette,
+        (not background) and 0 or nil)
 end
 
 -- FILM chunks contain mixed MULTI_INIT, script and variable-length FILM data,
