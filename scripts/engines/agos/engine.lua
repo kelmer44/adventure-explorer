@@ -1048,12 +1048,16 @@ local function composite(ctx, ops, screen_w, screen_h)
             local e = find_raw(ctx, o.image)
             if e then
                 local px = decode_image(ctx.f2, e, o.bank * 16)
+                -- vc10_draw x counts 8-pixel columns (drawImage). On an image
+                -- wider than the screen it is instead where the camera starts
+                -- (horizontalScroll), so the whole room goes at the left edge.
+                local left = e.width > 320 and 0 or o.x * 8
                 for row = 0, e.height - 1 do
                     local Y = o.y + row
                     if Y >= 0 and Y < screen_h then
                         local srow = row * e.width
                         for col = 0, e.width - 1 do
-                            local X = o.x + col
+                            local X = left + col
                             if X >= 0 and X < screen_w then
                                 local sx = ((o.flags or 0) % 2 == 1) and (e.width - col - 1) or col
                                 local color = px[srow + sx + 1] or 0
@@ -1186,6 +1190,225 @@ local function audio_catalog(game_path, game)
 end
 
 -- ============================================================================
+-- Room sprites
+--
+-- A room's picture script only draws part of the room: the rest (often filling
+-- black holes left in the background) are sprites it starts with
+-- vc3_loadSprite. Follow those the way the game does on a first visit, with
+-- every VGA variable and bit flag still clear.
+-- ============================================================================
+
+local function find_by_id(list, id)
+    for _, e in ipairs(list) do
+        if e.id == id then return e end
+    end
+    return nil
+end
+
+-- true / false for conditional opcodes, i.e. whether the next one runs.
+local function vga_condition(op, f1, q, st)
+    local a, b = u16be(f1, q), u16be(f1, q + 2)
+    local function var(i) return st.vars[i] or 0 end
+    if op == 5 then return var(a) == b % 65536
+    elseif op == 7 then return true                -- nothing is here yet
+    elseif op == 38 then return var(a) ~= 0
+    elseif op == 43 then return st.bits[a] == true
+    elseif op == 44 then return not st.bits[a]
+    elseif op == 66 then return var(a) == var(b)
+    elseif op == 67 then return var(a) < var(b)
+    elseif op == 68 then return var(a) > var(b)
+    elseif op == 6 or op == 8 or op == 9 or op == 59 or op == 64 or op == 71 then return false
+    end
+    return true
+end
+
+local CONDITIONS = {
+    [5] = true, [6] = true, [7] = true, [8] = true, [9] = true, [38] = true,
+    [43] = true, [44] = true, [59] = true, [64] = true, [66] = true,
+    [67] = true, [68] = true, [71] = true,
+}
+
+-- Walk a script along the path taken at the start of the game, handing every
+-- executed instruction to visit(op, q). visit returns true to stop.
+local function walk_vga(f1, script_off, game, st, visit)
+    local L = VC_LEN[game]
+    local len, maxop = L[1], L[3]
+    local alen = (game == 1) and 2 or 1
+    local p, guard, seen = script_off + 1, 0, {}
+    local skip = false
+
+    while p + alen - 1 <= #f1 and guard < 4000 do
+        guard = guard + 1
+        local op = (game == 1) and u16be(f1, p) or u8(f1, p)
+        if op == 0 or op >= maxop then return "end" end
+        local q, n = p + alen, len[op]
+        if n == -1 then
+            local e = q + 2
+            while e + 1 <= #f1 and u16be(f1, e) ~= 999 do e = e + 4 end
+            n = (e + 2) - q
+        end
+        if q + n - 1 > #f1 then return "end" end
+
+        if skip then
+            skip = false
+            p = q + n
+        else
+            if seen[p] then return "loop" end
+            seen[p] = true
+            if op == 39 then st.vars[u16be(f1, q)] = u16be(f1, q + 2)
+            elseif op == 49 then st.bits[u16be(f1, q)] = true
+            elseif op == 50 then st.bits[u16be(f1, q)] = nil
+            elseif CONDITIONS[op] then skip = not vga_condition(op, f1, q, st)
+            end
+            local stop = visit(op, q)
+            if stop then return stop end
+            if op == 18 then
+                p = q + n + s16be(f1, q)
+                if p < 1 then return "end" end
+            elseif op == 19 then
+                return "loop"
+            else
+                p = q + n
+            end
+        end
+    end
+    return "end"
+end
+
+local function read_load(f1, q, game)
+    local i = q + 2
+    local zone, sprite
+    if game == 2 then
+        zone, sprite = u16be(f1, i), u16be(f1, i + 2)
+        i = i + 4
+    else
+        sprite = u16be(f1, i)
+        zone = math.floor(sprite / 100)
+        i = i + 2
+    end
+    return { zone = zone, sprite = sprite, x = s16be(f1, i), y = s16be(f1, i + 2),
+             bank = u16be(f1, i + 4) % 16 }
+end
+
+-- The sprites on screen once a room's picture script has run, in load order.
+-- hidden marks ones that are not (yet) visible: they wait for a game event or
+-- only play once.
+local function room_sprites(game_path, ctx, script_off)
+    local game = ctx.game
+    local st = { vars = {}, bits = {} }
+    local queue, started, out = {}, {}, {}
+
+    local function load(f1, q)
+        local s = read_load(f1, q, game)
+        local key = s.zone .. ":" .. s.sprite
+        if not started[key] then
+            started[key] = true
+            queue[#queue + 1] = s
+        end
+    end
+
+    local function picture(zctx, off, depth)
+        walk_vga(zctx.f1, off, game, st, function(op, q)
+            if op == 3 then
+                load(zctx.f1, q)
+            elseif op == 2 and depth < 4 then
+                local id = u16be(zctx.f1, q)
+                local other = load_zone(game_path, math.floor(id / 100), game)
+                local im = other and find_by_id(other.images, id)
+                if im then picture(other, im.scriptOffs, depth + 1) end
+            end
+        end)
+    end
+    picture(ctx, script_off, 0)
+
+    local i = 1
+    while i <= #queue and i <= 200 do
+        local s = queue[i]
+        i = i + 1
+        local zctx = load_zone(game_path, s.zone, game)
+        local an = zctx and find_by_id(zctx.anims, s.sprite)
+        if an then
+            local x, y, first, last = s.x, s.y, nil, nil
+            local waited, halted = false, false
+            local f1 = zctx.f1
+            local ending = walk_vga(f1, an.scriptOffs, game, st, function(op, q)
+                if op == 3 then load(f1, q)
+                elseif op == 13 then x = x + s16be(f1, q)
+                elseif op == 14 or op == 37 then y = y + s16be(f1, q)
+                elseif op == 24 then
+                    local image = s16be(f1, q)
+                    x, y = x + s16be(f1, q + 2), y + s16be(f1, q + 4)
+                    local flags = (game == 1) and u16be(f1, q + 6) or u8(f1, q + 6)
+                    last = image > 0 and { image = image, x = x, y = y, flags = flags } or nil
+                    first = first or last
+                elseif op == 16 then
+                    if last then return "rest" end
+                    waited = true
+                elseif op == 25 then
+                    halted = true
+                    return "halt"
+                end
+            end)
+            -- A looping animation is shown at its first frame, anything that
+            -- comes to rest at the frame it rests on.
+            local frame = (ending == "loop") and first or last or first
+            if frame then
+                out[#out + 1] = {
+                    zone = s.zone, sprite = s.sprite, ctx = zctx,
+                    image = frame.image, x = frame.x, y = frame.y,
+                    flags = frame.flags, bank = s.bank,
+                    hidden = waited or halted,
+                }
+            end
+        end
+    end
+    return out
+end
+
+-- One toggleable layer holding a single sprite.
+local function sprite_layer(s, pal)
+    local e = find_raw(s.ctx, s.image)
+    if not e then return nil end
+    local w, h = e.width, e.height
+    local px = composite(s.ctx, { { op = "draw", image = s.image, bank = s.bank,
+                                    x = 0, y = 0, flags = s.flags } }, w, h)
+    local handle = image_create_indexed(w, h, px, pal, 0)
+    if not handle then return nil end
+    return { name = string.format("Sprite %d", s.sprite), group = "Sprites",
+             x = s.x * 8, y = s.y, visible = not s.hidden, image = handle }
+end
+
+-- The scripts in a zone that draw something, and which of them is the room
+-- background (the rest are overlays).
+local function room_views(ctx)
+    local byindex = {}
+    for _, e in ipairs(ctx.raw) do byindex[e.index] = e end
+    local bg_best, bg_score
+    local layers = {}
+    for _, im in ipairs(ctx.images) do
+        local ops = run_vga_script(ctx.f1, im.scriptOffs, ctx.game)
+        local ndraw, nwide, npal = 0, 0, 0
+        for _, o in ipairs(ops) do
+            if o.op == "draw" and o.image ~= 0 then
+                ndraw = ndraw + 1
+                local e = byindex[o.image]
+                if e and (e.kind == "5bpp" or e.width >= 320) then
+                    nwide = nwide + 1
+                end
+            elseif o.op == "pal" then
+                npal = npal + 1
+            end
+        end
+        if ndraw > 0 then
+            local score = nwide * 1000 + npal
+            layers[#layers + 1] = { im = im, ndraw = ndraw, wide = nwide }
+            if not bg_score or score > bg_score then bg_best, bg_score = im, score end
+        end
+    end
+    return layers, bg_best
+end
+
+-- ============================================================================
 -- Resource tree
 -- ============================================================================
 
@@ -1220,28 +1443,7 @@ function engine.get_resources(game_path)
                 -- scripts with draws are overlay layers.
                 local byindex = {}
                 for _, e in ipairs(ctx.raw) do byindex[e.index] = e end
-                local bg_best, bg_score
-                local layers = {}
-                for _, im in ipairs(ctx.images) do
-                    local ops = run_vga_script(f1, im.scriptOffs, game)
-                    local ndraw, nwide, npal = 0, 0, 0
-                    for _, o in ipairs(ops) do
-                        if o.op == "draw" and o.image ~= 0 then
-                            ndraw = ndraw + 1
-                            local e = byindex[o.image]
-                            if e and (e.kind == "5bpp" or e.width >= 320) then
-                                nwide = nwide + 1
-                            end
-                        elseif o.op == "pal" then
-                            npal = npal + 1
-                        end
-                    end
-                    if ndraw > 0 then
-                        local score = nwide * 1000 + npal
-                        layers[#layers + 1] = { im = im, ndraw = ndraw, wide = nwide }
-                        if not bg_score or score > bg_score then bg_best, bg_score = im, score end
-                    end
-                end
+                local layers, bg_best = room_views(ctx)
                 for _, L in ipairs(layers) do
                     local is_bg = (bg_best ~= nil and L.im.index == bg_best.index)
                     children[#children + 1] = {
@@ -1249,7 +1451,7 @@ function engine.get_resources(game_path)
                         name = is_bg
                             and string.format("Room %d (background)", zone)
                             or  string.format("Overlay %d (%d draws)", L.im.id, L.ndraw),
-                        type = "image",
+                        type = is_bg and "composite" or "image",
                     }
                     if is_bg then total_bg = total_bg + 1 end
                 end
@@ -1392,14 +1594,31 @@ function engine.load_resource(game_path, resource_id)
         if not im then return nil end
         local ops   = run_vga_script(ctx.f1, im.scriptOffs, game)
         local pal   = build_palette(ctx.f1, ops, ctx.global_pal)
-        local canvas = composite(ctx, ops, SCREEN_W, SCREEN_H)
-        local handle = image_create_indexed(SCREEN_W, SCREEN_H, canvas, pal)
+        local width = SCREEN_W
+        for _, o in ipairs(ops) do
+            local e = o.op == "draw" and find_raw(ctx, o.image)
+            if e and e.width > width then width = e.width end
+        end
+        local canvas = composite(ctx, ops, width, SCREEN_H)
+        local handle = image_create_indexed(width, SCREEN_H, canvas, pal)
         if not handle then return nil end
+        local _, background = room_views(ctx)
+        if not background or background.index ~= idx then
+            return {
+                type = "image", image = handle,
+                description = string.format("Zone %d overlay (sprite %d) - %d draw ops",
+                    zone, im.id, #ops),
+            }
+        end
+        local layers = { { name = "Background", group = "Background", x = 0, y = 0, image = handle } }
+        for _, sprite in ipairs(room_sprites(game_path, ctx, im.scriptOffs)) do
+            layers[#layers + 1] = sprite_layer(sprite, pal)
+        end
         return {
-            type = "image", image = handle,
+            type = "composite", width = width, height = SCREEN_H, layers = layers,
             description = string.format(
-                "Zone %d room view (sprite %d) - %dx%d composited from %d draw ops",
-                zone, im.id, SCREEN_W, SCREEN_H, #ops),
+                "Zone %d room view (sprite %d) - %d draw ops and %d sprites",
+                zone, im.id, #ops, #layers - 1),
         }
     end
 
