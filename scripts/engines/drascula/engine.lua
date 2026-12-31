@@ -352,12 +352,63 @@ end
 
 -- ── Resource tree ─────────────────────────────────────────────────────────
 
+-- John Hacker, the protagonist, is cut from three full-screen sheets: 97.ALG
+-- walks left (row y=0) and right (row y=72), 96.ALG faces the player and 99.ALG
+-- faces away. Cells are 43x70, the standing cell is at x=0 and six walk cells
+-- follow (see ScummVM's moveCharacters). Colour 255 is transparent.
+local HERO_W, HERO_H, HERO_WALK_CELLS = 43, 70, 6
+local HERO_POSES = {
+    { key = "front", name = "Front", sheet = 96, y = 72 },
+    { key = "left",  name = "Left",  sheet = 97, y = 0 },
+    { key = "right", name = "Right", sheet = 97, y = 72 },
+    { key = "back",  name = "Back",  sheet = 99, y = 72 },
+}
+
+local function hero_frame(sheet, x, y)
+    local pic = crop(sheet, x, y, HERO_W, HERO_H)
+    return image_create_indexed(pic.width, pic.height, pic.pixels, pic.palette, 255)
+end
+
+local function load_hero(game_path, mode, key)
+    for _, pose in ipairs(HERO_POSES) do
+        if pose.key == key then
+            local file = name_map(game_path)[pose.sheet .. ".ALG"]
+            local sheet = file and decode_alg(game_path .. "/" .. file)
+            if not sheet then return nil end
+            if mode == "stand" then
+                return { type = "image", image = hero_frame(sheet, 0, pose.y),
+                         description = "John Hacker standing, " .. key }
+            end
+            local frames = {}
+            for i = 1, HERO_WALK_CELLS do
+                frames[i] = hero_frame(sheet, i * HERO_W, pose.y)
+            end
+            return { type = "animation", animation = animation_create(frames, 120),
+                     image = frames[1], frames = frames,
+                     description = "John Hacker walking, " .. key }
+        end
+    end
+    return nil
+end
+
 function engine.get_resources(game_path)
     if not detect(game_path) then return {} end
     local idx = build_index(game_path)
     if #idx.rooms == 0 then return {} end
 
     local tree = {}
+
+    local hero_cat = { id = "characters", name = "Characters", type = "category", children = {} }
+    for _, mode in ipairs({ { "stand", "Standing", "image" }, { "walk", "Walking", "animation" } }) do
+        for _, pose in ipairs(HERO_POSES) do
+            hero_cat.children[#hero_cat.children + 1] = {
+                id = string.format("char:DRASCULA:%s:%s", mode[1], pose.key),
+                name = string.format("John Hacker - %s %s", mode[2], pose.name),
+                type = mode[3]
+            }
+        end
+    end
+    tree[#tree + 1] = hero_cat
 
     local rooms_cat = {
         id = "rooms",
@@ -413,6 +464,11 @@ end
 -- ── Resource loading ──────────────────────────────────────────────────────
 
 function engine.load_resource(game_path, resource_id, palette_id)
+    local mode, key = resource_id:match("^char:DRASCULA:(%a+):(%a+)$")
+    if mode then
+        return load_hero(game_path, mode, key)
+    end
+
     -- Lua patterns have no `?` quantifier, so match the two shapes separately.
     local kind, room_str, obj_str
     local bg_room = resource_id:match("^bg:DRASCULA:(%d+)$")

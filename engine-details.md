@@ -450,6 +450,9 @@ Open the unpacked game data folder containing numbered `.ALD` room descriptions 
 `.ALG` pictures, including `14.ALD`. The detector checks several room files and a valid
 picture; packed distribution archives must be unpacked first.
 
+**Characters** holds John Hacker standing and walking in four directions, cut from
+`96.ALG` (front), `97.ALG` (left and right) and `99.ALG` (back).
+
 <a id="dreamweb"></a>
 
 ## DreamWeb
@@ -679,6 +682,9 @@ the decoder needs a moment to settle.
 Open the folder containing `RESOURCE.000`, `RESOURCE.003` and at least `RESOURCE.A00` or
 `RESOURCE.B00`. Keep the remaining chapter, speech, music and sound resource files
 alongside them.
+
+**Characters** holds Ron and Sue standing and walking in six directions, decoded from
+their actor banks in `RESOURCE.000`. Shadows are not included.
 
 <a id="saga"></a>
 

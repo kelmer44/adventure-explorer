@@ -581,6 +581,123 @@ local function decompress_zbuffer_rle(data)
     return result, n
 end
 
+-- ── Protagonist actor banks (RESOURCE.000) ───────────────────────
+-- Ron and Sue are not part of any scene: each has a bank of 14 consecutive
+-- segments in RESOURCE.000 (ScummVM's loadResource000ActorBank). Segments 1-6
+-- are the run streams of six facings, segment 7 holds 13 descriptors of 28
+-- bytes per facing (cel 0 standing, 1-12 walking); the rest are shadows. Actor
+-- colours start at 0xD0 and come from a separate 48-colour, 6-bit palette.
+local ACTOR_FIRST_COLOR  = 0xD0
+local ACTOR_PALETTE_SIZE = 0x90
+local ACTOR_DESCRIPTOR   = 28
+local ACTOR_CELS         = 13
+local ACTORS = {
+    { key = "ron", name = "Ron", bank = 0x00, palette = 0xCC },
+    { key = "sue", name = "Sue", bank = 0xD0, palette = 0x108 },
+}
+local ACTOR_FACINGS = {
+    { key = "front",      name = "Front",      index = 3 },
+    { key = "left",       name = "Left",       index = 4 },
+    { key = "right",      name = "Right",      index = 2 },
+    { key = "back",       name = "Back",       index = 0 },
+    { key = "back_left",  name = "Back Left",  index = 5 },
+    { key = "back_right", name = "Back Right", index = 1 },
+}
+
+local function find_by_key(list, key)
+    for _, item in ipairs(list) do
+        if item.key == key then return item end
+    end
+end
+
+-- Returns one facing's cels as palette-indexed frames on a shared canvas,
+-- aligned on their anchor (the feet) so the walk does not jitter.
+local function load_actor(game_path, mode, actor_key, facing_key)
+    local actor, facing = find_by_key(ACTORS, actor_key), find_by_key(ACTOR_FACINGS, facing_key)
+    local path = find_file(game_path, "RESOURCE.000")
+    if not actor or not facing or not path then return nil end
+
+    local f = file_open(path)
+    if not f then return nil end
+    local offsets = file_read(f, R000_HEADER_SIZE, R000_TABLE_SIZE)
+    local sizes = file_read(f, R000_HEADER_SIZE + R000_TABLE_SIZE, R000_TABLE_SIZE)
+    if not offsets or not sizes then file_close(f) return nil end
+
+    local position = u32le(offsets, actor.bank + 1)
+    local run_offset, descriptors_offset
+    for segment = 0, 6 do
+        if segment == facing.index then run_offset = position end
+        if segment == 6 then descriptors_offset = position end
+        position = position + u32le(sizes, actor.bank + segment * 4 + 1)
+    end
+    local runs = file_read(f, run_offset, u32le(sizes, actor.bank + facing.index * 4 + 1))
+    local descriptors = file_read(f, descriptors_offset, u32le(sizes, actor.bank + 6 * 4 + 1))
+    local colors = file_read(f, u32le(offsets, actor.palette + 1), ACTOR_PALETTE_SIZE)
+    file_close(f)
+    if not runs or not descriptors or not colors then return nil end
+
+    local palette = {}
+    for i = 1, 768 do palette[i] = 0 end
+    for i = 1, #colors do
+        palette[ACTOR_FIRST_COLOR * 3 + i] = math.min(255, colors:byte(i) * 4)
+    end
+
+    local first_cel, last_cel = 0, 0
+    if mode == "walk" then first_cel, last_cel = 1, ACTOR_CELS - 1 end
+
+    local cels = {}
+    local left, top, right, bottom = 0, 0, 0, 0
+    for cel = first_cel, last_cel do
+        local base = (facing.index * ACTOR_CELS + cel) * ACTOR_DESCRIPTOR
+        if base + ACTOR_DESCRIPTOR > #descriptors then break end
+        local entry = {
+            anchor_x = s16le(u16le(descriptors, base + 13)),
+            anchor_y = s16le(u16le(descriptors, base + 17)),
+            runs = {},
+        }
+        local cursor = u32le(descriptors, base + 1) + 1
+        for _ = 1, u32le(descriptors, base + 5) do
+            if cursor + 2 > #runs then break end
+            local x, y, count = runs:byte(cursor, cursor + 2)
+            cursor = cursor + 3
+            if count > 0 then
+                entry.runs[#entry.runs + 1] = { x = x - entry.anchor_x, y = y - entry.anchor_y,
+                                                count = count, data = cursor }
+                local run = entry.runs[#entry.runs]
+                left, top = math.min(left, run.x), math.min(top, run.y)
+                right, bottom = math.max(right, run.x + count), math.max(bottom, run.y + 1)
+            end
+            cursor = cursor + count
+        end
+        cels[#cels + 1] = entry
+    end
+
+    local width, height = right - left, bottom - top
+    if #cels == 0 or width <= 0 or height <= 0 then return nil end
+
+    local frames = {}
+    for n, cel in ipairs(cels) do
+        local pixels = {}
+        for i = 1, width * height do pixels[i] = 0 end
+        for _, run in ipairs(cel.runs) do
+            local row = (run.y - top) * width + run.x - left
+            for k = 0, run.count - 1 do
+                pixels[row + k + 1] = runs:byte(run.data + k) or 0
+            end
+        end
+        frames[n] = image_create_indexed(width, height, pixels, palette, 0)
+    end
+
+    local doing = mode == "walk" and "walking" or "standing"
+    local description = string.format("%s %s, %s - %dx%d",
+        actor.name, doing, facing.name:lower(), width, height)
+    if mode ~= "walk" then
+        return { type = "image", image = frames[1], description = description }
+    end
+    return { type = "animation", animation = animation_create(frames, 80),
+             image = frames[1], frames = frames, description = description }
+end
+
 -- ── Detection ────────────────────────────────────────────────────
 
 function engine.detect(game_path)
@@ -867,12 +984,37 @@ function engine.get_resources(game_path)
         end
     end
 
+    if find_file(game_path, "RESOURCE.000") then
+        local characters = { id = "characters", name = "Characters", type = "category", children = {} }
+        for _, actor in ipairs(ACTORS) do
+            local node = { id = "characters_" .. actor.key, name = actor.name,
+                           type = "category", children = {} }
+            for _, mode in ipairs({ { "stand", "Standing", "image" }, { "walk", "Walking", "animation" } }) do
+                for _, facing in ipairs(ACTOR_FACINGS) do
+                    node.children[#node.children + 1] = {
+                        id = string.format("actor_%s_%s_%s", mode[1], actor.key, facing.key),
+                        name = string.format("%s %s", mode[2], facing.name),
+                        type = mode[3]
+                    }
+                end
+            end
+            characters.children[#characters.children + 1] = node
+        end
+        table.insert(resources, 1, characters)
+    end
+
     return resources
 end
 
 -- ── Resource dispatcher ──────────────────────────────────────────
 
 function engine.load_resource(game_path, resource_id, palette_id)
+    -- Protagonists: actor_stand_ron_front, actor_walk_sue_back_left
+    local mode, actor, facing = resource_id:match("^actor_(%a+)_(%a+)_([%a_]+)$")
+    if mode then
+        return load_actor(game_path, mode, actor, facing)
+    end
+
     -- Background: bg_A00, bg_B05, etc.
     if resource_id:match("^bg_%u%d%d$") then
         return load_background(game_path, resource_id:sub(4), palette_id)

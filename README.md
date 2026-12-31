@@ -99,7 +99,7 @@ Extract `engine-scripts.zip` so that `scripts/engines/` is in the **working dire
 | [Dark Seed 2](engine-details.md#darkseed2) | 1995 | `darkseed2` | Backgrounds, Sprites, UI, Room Thumbnails, Palettes | ✅ Working* |
 | [Discworld 1 & 2](engine-details.md#tinsel) | 1995/96 | `tinsel` | Backgrounds, Sprites, Animations | ✅ Working |
 | [Discworld Noir](engine-details.md#noir) | 1999 | `noir` | RGB565 Backgrounds/Screens, Sprites/Overlays, Music, Speech/Sound, Text, Scene Data | ✅ Working* |
-| [Drascula: The Vampire Strikes Back](engine-details.md#drascula) | 1996 | `drascula` | Backgrounds, Object Sprites | ✅ Working |
+| [Drascula: The Vampire Strikes Back](engine-details.md#drascula) | 1996 | `drascula` | Backgrounds, Object Sprites, Characters | ✅ Working |
 | [DreamWeb](engine-details.md#dreamweb) | 1994 | `dreamweb` | Tiled Backgrounds, Sprites/UI, Fonts, Object Animations, PCX Titles, Palettes, PCM Sound/Music, CD Speech, Text, Data | ✅ Working* |
 | [El Sulfato Atomico](engine-details.md#sulfato) | 1998 | `sulfato` | Backgrounds, Sprite Sheets, Palettes, FLC Animation Previews, Speech, Sound, Room Data | ✅ Working* |
 | [El Tesoro de la Isla Alcachofa](engine-details.md#tesoro) | 2000 | `tesoro` | RGB565 Backgrounds, Sprites, Step Animations, Room Composites, Shadow Masks, Speech Text, Scripts | ✅ Working* |
@@ -111,7 +111,7 @@ Extract `engine-scripts.zip` so that `scripts/engines/` is in the **working dire
 | [Gobliiins / Gobliins 2 / Goblins Quest 3](engine-details.md#gob) | 1991-93 | `gob` | Backgrounds, Sprites, Palettes, Sound, Music | ✅ Working |
 | [Grim Fandango](engine-details.md#grim) | 1998 | `grim` | RGB565 Bitmaps, Depth Masks, Textures, Palettes, Speech, Sound, Music, Dialogue, Scene Data | ✅ Working* |
 | [Harvester](engine-details.md#harvester) | 1996 | `harvester` | Backgrounds, Sprites, Sound Effects, Voices, Music, Dialogue and Script Text | ✅ Working |
-| [Hollywood Monsters](engine-details.md#hollywoodmonsters) | 1997 | `hollywoodmonsters` | Backgrounds, Sprites, Palettes, Speech, Music, Sound | ✅ Working |
+| [Hollywood Monsters](engine-details.md#hollywoodmonsters) | 1997 | `hollywoodmonsters` | Backgrounds, Characters, Sprites, Palettes, Speech, Music, Sound | ✅ Working |
 | [I Have No Mouth, and I Must Scream](engine-details.md#saga) | 1995 | `saga` | Backgrounds, Masks, Sprite Frames, Animation Previews, Palettes, Text, Speech, Sound, Music (XMI→MIDI), Data | ✅ Working* |
 | [Igor: Objective Uikokahonia](engine-details.md#igor) | 1994 | `igor` | Backgrounds, Masks, Sprites, Animations, Text, Music, Sound Effects, Speech | ✅ Working |
 | [Interspective (Innocent Until Caught, etc.)](engine-details.md#interspective) | 1993-96 | `interspective` | Backgrounds, Sprites, Sound, Speech, Music, Text | ✅ Working |
