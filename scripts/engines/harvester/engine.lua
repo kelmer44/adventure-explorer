@@ -12,9 +12,9 @@
 -- The loader probes header sizes 8-32 to find one where remaining = w*h.
 --
 -- ABM global header (8 bytes): u32le num_cells, u32le max_frame_size
--- ABM per-cell header (21 bytes):
---   u32le pad_x, u32le pad_y, u32le width, u32le height,
---   u8 compression (0=raw, 1=RLE), u32le payload_length
+-- ABM per-cell header (25 bytes):
+--   u32le x_offset, u32le y_offset, u32le width, u32le height,
+--   u8 compression (0=raw, 1=RLE), u32le payload_length, 4 more bytes
 -- RLE: control byte bit7=0 → lower 7 bits literal count;
 --      control byte bit7=1 → lower 7 bits repeat count of next byte
 --
@@ -213,12 +213,12 @@ local function load_abm_data(data, pal)
     local pos = 9  -- after 8-byte global header
 
     for _ = 1, num_cells do
-        if pos + 20 > #data then break end
+        if pos + 24 > #data then break end
         local w      = u32le(data, pos + 8)
         local h      = u32le(data, pos + 12)
         local comp   = u8(data, pos + 16)
         local pay_sz = u32le(data, pos + 17)
-        local pix_pos = pos + 21
+        local pix_pos = pos + 25
 
         if w < 1 or w > 4096 or h < 1 or h > 4096 then break end
         if pix_pos + pay_sz - 1 > #data then break end
@@ -234,7 +234,8 @@ local function load_abm_data(data, pal)
         end
         pos = pix_pos + pay_sz
 
-        table.insert(frames, image_create_indexed(w, h, pix, pal))
+        -- Palette index 0 is transparent in sprites.
+        table.insert(frames, image_create_indexed(w, h, pix, pal, 0))
     end
 
     if #frames == 0 then return nil end

@@ -774,6 +774,9 @@ Open the folder containing the game's prefixed `GRAF.DAT` or `MAIN.DAT` files, s
 `IUC_GRAF.DAT` or `VIC_MAIN.DAT`. Recognized prefixes are `VIC_`, `IUC_`, `GBG_`,
 `CER_`, `JTL_` and `YSA_`; keep the matching resource files together.
 
+- **Sprites** (Guilty) lists the banks of both protagonists. The sprite map in `GBG_MAIN.DAT`
+  has no records for Ysanne's `y_*` banks, so their frame widths and heights are inferred
+  from the pixels and could be wrong for an untested release.
 - **Sound** lists every clip in the `*_Snn.DAT` files and, for Genesis, the `VIC_S99`,
   `VIC_S999`, `VIC_VBn` and `VIC_VSn` speech banks. Genesis stores back-to-back RIFF
   WAVE files, Guilty and Orion Creative VOC files, and IUC bare VOC block chains with a

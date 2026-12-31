@@ -732,6 +732,97 @@ local function orion_archive_index(game_path)
     return table.concat(names, "\n")
 end
 
+-- Read the bank at `base` in `path`.  `sprites` holds the sprite map records,
+-- or is nil for a bank the map does not list, whose frame sizes are inferred.
+local function read_bank(path, base, image, sprites, encoding)
+    if not path or not base then return nil end
+    local bf = file_open(path)
+    if not bf then return nil end
+    local bdata = file_read(bf, 0, file_size(bf))
+    file_close(bf)
+    if not bdata or base + 8 > #bdata then return nil end
+
+    local size = u32le(bdata, base + 1)
+    local off0 = u32le(bdata, base + 4 + 1)
+    local count = sprites and #sprites or math.floor(off0 / 4)
+    if off0 ~= count * 4 or count == 0 then return nil end
+    if base + 4 + count * 4 > #bdata then return nil end
+    if not sprites and base + 12 + size > #bdata then return nil end
+
+    local name = bdata:sub(base + 4 + size + 1, base + 4 + size + 8)
+    name = name:gsub("%z", ""):gsub("%s+$", "")
+    if name == "" then name = "bank" .. image end
+
+    local offsets = {}
+    for k = 0, count - 1 do
+        offsets[k] = u32le(bdata, base + 4 + k * 4 + 1)
+        if sprites and encoding == "raw" then
+            local sz = sprites[k + 1].width * sprites[k + 1].height
+            if offsets[k] + sz > size then return nil end
+        end
+    end
+
+    return {
+        image    = image,
+        file     = path,
+        base     = base,
+        name     = name,
+        sprites  = sprites,
+        offsets  = offsets,
+        encoding = encoding,
+        data     = bdata,
+        size     = size
+    }
+end
+
+-- Width and height of a raw character frame of which only the byte length is
+-- known: the factor pair whose rows line up best with the row below.
+local function infer_frame_size(data, start, length)
+    local best_w, best_h, best_score
+    for h = 28, 57 do
+        local w = length / h
+        if w == math.floor(w) and w >= 6 and w <= 60 then
+            local differing = 0
+            for i = start, start + length - w - 1 do
+                local a, b = data:byte(i), data:byte(i + w)
+                if a ~= b then differing = differing + 1 end
+                if (a == 0) ~= (b == 0) then differing = differing + 1 end
+            end
+            local score = differing / length
+            if not best_score or score < best_score then
+                best_w, best_h, best_score = w, h, score
+            end
+        end
+    end
+    return best_w, best_h
+end
+
+-- Ysanne's banks (y_walk1, y_talk, ...) are in GRAF.DAT but not in the sprite
+-- map, so nothing stores their frame sizes next to Jack's.
+local function add_unindexed_banks(banks, path, graf)
+    for image = 1, math.floor(#graf / 4) do
+        local bank = not banks[image] and
+            read_bank(path, graf_offset(graf, image), image, nil, "raw")
+        if bank and bank.name:match("^y_") then
+            local count = math.floor(u32le(bank.data, bank.base + 5) / 4)
+            local sprites = {}
+            for k = 0, count - 1 do
+                local length = (bank.offsets[k + 1] or bank.size) - bank.offsets[k]
+                local w, h = infer_frame_size(bank.data,
+                    bank.base + 5 + bank.offsets[k], length)
+                if not w then sprites = nil break end
+                sprites[#sprites + 1] = { index = k, width = w, height = h }
+            end
+            if sprites then
+                bank.sprites = sprites
+                bank.data = nil
+                if bank then bank.data = nil end
+                banks[image] = bank
+            end
+        end
+    end
+end
+
 local function get_sprite_banks(game_path, prefix)
     local key = game_path .. "|" .. prefix
     if bank_cache[key] then return bank_cache[key] end
@@ -835,46 +926,21 @@ local function get_sprite_banks(game_path, prefix)
                 local num = fname:match("(%d%d%d)")
                 if num then path = resolve_file(game_path, prefix .. num .. ".DAT") end
             end
-            if base and path then
-                local bf = file_open(path)
-                if bf then
-                    local bdata = file_read(bf, 0, file_size(bf))
-                    file_close(bf)
-                    if bdata and base + 8 <= #bdata then
-                        local count = #groups[image]
-                        local off0 = u32le(bdata, base + 4 + 1)
-                        if off0 == count * 4 then
-                            local size = u32le(bdata, base + 1)
-                            local name = bdata:sub(base + 4 + size + 1, base + 4 + size + 8)
-                            name = name:gsub("%z", ""):gsub("%s+$", "")
-                            if name == "" then name = "bank" .. image end
-
-                            local offsets = {}
-                            local valid = true
-                            for k = 0, count - 1 do
-                                local oo = u32le(bdata, base + 4 + k * 4 + 1)
-                                offsets[k] = oo
-                                if encoding == "raw" then
-                                    local sz = groups[image][k + 1].width * groups[image][k + 1].height
-                                    if oo + sz > size then valid = false end
-                                end
-                            end
-                            if valid then
-                                banks[image] = {
-                                    image    = image,
-                                    file     = path,
-                                    base     = base,
-                                    name     = name,
-                                    sprites  = groups[image],
-                                    offsets  = offsets,
-                                    encoding = encoding
-                                }
-                            end
-                        end
-                    end
+            if base then
+                local bank = read_bank(path, base, image, groups[image], encoding)
+                -- Guilty: images 17-33 are stored in GBG_000.DAT although the
+                -- image directory names a later file.
+                if not bank and not is_gene then
+                    bank = read_bank(resolve_file(game_path, prefix .. "000.DAT"),
+                                     base, image, groups[image], encoding)
                 end
+                banks[image] = bank
             end
         end
+    end
+
+    if prefix_upper == "GBG_" then
+        add_unindexed_banks(banks, resolve_file(game_path, prefix .. "000.DAT"), graf)
     end
 
     bank_cache[key] = banks
