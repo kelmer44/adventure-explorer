@@ -37,6 +37,8 @@ engine.version     = "5.1"
 
 local floor = math.floor
 
+local Rooms = require("sci_rooms")
+
 local function u8(data, pos)  return data:byte(pos) end
 local function i8(data, pos)
     local v = data:byte(pos)
@@ -2683,6 +2685,59 @@ local function sci_adlib_patch(game_path, info)
     return info.adlib_patch or nil
 end
 
+-- ============================================================================
+-- Room composites: the picture plus the sprites the room's script puts on it
+-- (see sci_rooms.lua). SCI32 games are not covered.
+-- ============================================================================
+
+local room_cache = {}
+
+local function room_game(game_path, info)
+    if info.ver == "sci2" then return nil end
+    local cached = room_cache[game_path]
+    if cached == nil then
+        cached = Rooms.open({
+            sci11 = info.ver == "sci11",
+            read = function(rtype, n)
+                local r = find_resource(info, rtype, n)
+                return r and read_resource(game_path, info, r)
+            end,
+        }) or false
+        room_cache[game_path] = cached
+    end
+    return cached or nil
+end
+
+local function room_nodes(game_path, info)
+    local game = room_game(game_path, info)
+    local nodes = {}
+    if not game then return nodes end
+    for _, r in ipairs(info.resources) do
+        if r.type == 2 then
+            local ok, room, _, pic = pcall(Rooms.room, game, r.number)
+            if ok and room then
+                if pic <= 0 then
+                    local ran, chosen = pcall(Rooms.sprites, game, r.number)
+                    pic = ran and chosen or pic
+                end
+                if pic > 0 and find_resource(info, 1, pic) then
+                    nodes[#nodes + 1] = {
+                        id = "room_" .. r.number,
+                        name = string.format("Room %d (Pic %d)", r.number, pic),
+                        type = "composite", number = r.number,
+                    }
+                end
+            end
+        end
+    end
+    table.sort(nodes, function(a, b) return a.number < b.number end)
+    return nodes
+end
+
+-- ============================================================================
+-- Detection / resource tree
+-- ============================================================================
+
 function engine.detect(game_path)
     if file_exists(game_path .. "/RESMAP.000") and file_exists(game_path .. "/RESSCI.000")
        and not file_exists(game_path .. "/RESOURCE.MAP") then
@@ -2776,6 +2831,16 @@ function engine.get_resources(game_path)
         end
     end
     if pic_palettes then table.insert(tree, pic_palettes) end
+
+    local rooms = room_nodes(game_path, info)
+    if #rooms > 0 then
+        table.insert(tree, 1, {
+            id = "type_rooms",
+            name = "Room Composites (" .. #rooms .. ")",
+            type = "category",
+            children = rooms,
+        })
+    end
 
     return tree
 end
@@ -2943,6 +3008,96 @@ local function load_pic(data, rnum, info, game_pal, override)
     return { type = "image", image = img, description = desc }
 end
 
+-- Building a room composite (listing them is above, near get_resources).
+local function pic_size(data)
+    if #data >= 38 and u16le(data, 1) == 0x26 then
+        local chp = u32le(data, 33) + 1
+        if u8(data, 5) ~= 0 and chp + 3 <= #data then return u16le(data, chp), u16le(data, chp + 2) end
+    end
+    return 320, 190
+end
+
+local function parse_view(data, info)
+    if info.ver == "sci11" and #data >= 14 and u16le(data, 5) == 1 then
+        return parse_view_sci11(data)
+    end
+    local loops, pal_ptr, vga = parse_view_old(data, info.vga)
+    if not loops and info.ver == "sci11" then return parse_view_sci11(data) end
+    return loops, pal_ptr, vga
+end
+
+-- The picture's colours, with whatever the view's own palette defines on top.
+local function merged_palette(base, over)
+    if not over then return base end
+    local pal = copy_palette(base)
+    for i = 0, 255 do
+        local p = i * 3
+        if over[p + 1] ~= 0 or over[p + 2] ~= 0 or over[p + 3] ~= 0 then
+            pal[p + 1], pal[p + 2], pal[p + 3] = over[p + 1], over[p + 2], over[p + 3]
+        end
+    end
+    return pal
+end
+
+local function sprite_layer(game_path, info, views, sprite, base_pal)
+    local v = views[sprite.view]
+    if v == nil then
+        local r = find_resource(info, 0, sprite.view)
+        local data = r and read_resource(game_path, info, r)
+        v = false
+        if data then
+            local loops, pal_ptr, vga = parse_view(data, info)
+            if loops and #loops > 0 then
+                local own = vga and pal_ptr and pal_ptr > 0 and pal_ptr <= #data
+                    and parse_vga_palette(data:sub(pal_ptr))
+                v = { data = data, loops = loops, pal = vga and merged_palette(base_pal, own) or ega_palette() }
+            end
+        end
+        views[sprite.view] = v
+    end
+    if not v then return nil end
+    local loop = v.loops[sprite.loop + 1] or v.loops[1]
+    local cel = loop and (loop[sprite.cel + 1] or loop[1])
+    local pix = cel and decode_cel(v.data, cel)
+    if not pix then return nil end
+    -- GfxView::getCelRect
+    local x = sprite.x + cel.displace_x - floor(cel.width / 2)
+    local y = sprite.y + cel.displace_y - sprite.z + 1 - cel.height
+    local handle = image_create_indexed(cel.width, cel.height, pix, v.pal, cel.clear_key)
+    if not handle then return nil end
+    return handle, x, y, cel.width, cel.height
+end
+
+local function load_room(game_path, info, number, game_pal)
+    local game = room_game(game_path, info)
+    if not game then return nil end
+    local pic, sprites = Rooms.sprites(game, number)
+    local r = pic and find_resource(info, 1, pic)
+    local data = r and read_resource(game_path, info, r)
+    if not data then return nil end
+    local base = load_pic(data, pic, info, game_pal, nil)
+    if not base.image then return base end
+    local width, height = pic_size(data)
+    local pal = info.vga and (pic_palette(data, game_pal(), info) or game_pal()) or ega_palette()
+    local layers = { { name = "Background", group = "Background", x = 0, y = 0, image = base.image } }
+    local views = {}
+    for _, sprite in ipairs(sprites) do
+        local handle, x, y, w, h = sprite_layer(game_path, info, views, sprite, pal)
+        -- sprites waiting off screen would never be seen
+        if handle and x < width and y < height and x + w > 0 and y + h > 0 then
+            layers[#layers + 1] = {
+                name = string.format("%s (view %d)", sprite.name, sprite.view),
+                group = sprite.visible and "Sprites" or "Not shown at start",
+                x = x, y = y, visible = sprite.visible, image = handle,
+            }
+        end
+    end
+    return {
+        type = "composite", width = width, height = height, layers = layers,
+        description = string.format("Room %d: Pic %d with %d sprites", number, pic, #layers - 1),
+    }
+end
+
 function engine.load_resource(game_path, resource_id, palette_id)
     local game_pal_cache
     local info = get_info(game_path)
@@ -2952,6 +3107,12 @@ function engine.load_resource(game_path, resource_id, palette_id)
     local function game_pal()
         if not game_pal_cache then game_pal_cache = load_game_palette(game_path, info) end
         return game_pal_cache
+    end
+
+    local room = resource_id:match("^room_(%d+)$")
+    if room then
+        return load_room(game_path, info, tonumber(room), game_pal)
+            or { type = "text", text = "Could not build this room" }
     end
 
     -- Palette of a picture, shown as a swatch grid (palette list entries)
